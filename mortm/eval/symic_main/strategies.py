@@ -16,6 +16,7 @@ from mortm.models.modules.config import (
 )
 from mortm.models.mortm5 import (
     AblationTransformer2,
+    ChunkDepthTransformer,
     MidiVision,
     OctupleTransformer,
     REMITransformer,
@@ -175,119 +176,130 @@ class SyMIcGroupedStrategy(ParadigmEvaluationStrategy):
         L = int(model.vq_layers)
         G = int(model.vq_groups)
         new_chunks = total_chunks - prompt_chunks
+        if prompt_chunks < 0:
+            raise ValueError(f"prompt_chunks must be >= 0, got {prompt_chunks}")
+        if new_chunks <= 0:
+            raise ValueError(
+                f"total_chunks ({total_chunks}) must exceed prompt_chunks ({prompt_chunks})"
+            )
         gen_bars = float(new_chunks) / float(CHUNKS_PER_BAR)
 
-        prompt_f32 = rasterize_notes_to_chunks_float(prompt_chunks, prompt_notes_5col)
+        prompt_f32 = (
+            rasterize_notes_to_chunks_float(prompt_chunks, prompt_notes_5col)
+            if prompt_chunks > 0
+            else np.zeros((0, 8, 128, 24), dtype=np.float32)
+        )
         model.eval()
         model.reset_kv_cache()
 
-        synchronize_device(dev)
-        t0 = time.perf_counter()
+        try:
+            synchronize_device(dev)
+            t0 = time.perf_counter()
 
-        prompt_seq = Mortm5PromptEncoder.encode_chunks_to_prompt(
-            prompt_f32,
-            vq_model=vq,
-            model=model,
-            slot_codes=slot_codes,
-            device=dev,
-        )
-        prompt_steps = int(prompt_seq.size(1))
-        target_soft_len = prompt_steps + new_chunks * L
+            prompt_seq = Mortm5PromptEncoder.encode_chunks_to_prompt(
+                prompt_f32,
+                vq_model=vq,
+                model=model,
+                slot_codes=slot_codes,
+                device=dev,
+            )
+            prompt_steps = int(prompt_seq.size(1))
+            target_soft_len = prompt_steps + new_chunks * L
 
-        h_t = model._forward_backbone_last_hidden(prompt_seq, is_prefill=True)
-        synchronize_device(dev)
-        t_prefill = time.perf_counter()
+            h_t = model._forward_backbone_last_hidden(prompt_seq, is_prefill=True)
+            synchronize_device(dev)
+            t_prefill = time.perf_counter()
 
-        cur_soft_pos = prompt_steps
-        generated: List[Tensor] = [prompt_seq]
-        use_depth_ar = hasattr(model.Wout, "_legacy_untrained_depth") and not bool(
-            model.Wout._legacy_untrained_depth
-        )
-        layer_stride = G * int(model.codebook_size)
-        prefix_soft_len = 1 + (4 if model.use_instrument_tokens else 0)
+            cur_soft_pos = prompt_steps
+            generated: List[Tensor] = [prompt_seq]
+            use_depth_ar = hasattr(model.Wout, "_legacy_untrained_depth") and not bool(
+                model.Wout._legacy_untrained_depth
+            )
+            layer_stride = G * int(model.codebook_size)
+            prefix_soft_len = 1 + (4 if model.use_instrument_tokens else 0)
 
-        while cur_soft_pos < target_soft_len:
-            step_pos = cur_soft_pos - 1
-            cur_layer_idx = max(0, cur_soft_pos - prefix_soft_len) % L
-            step_temp = sampling.temperature if cur_layer_idx == 0 else sampling.fine_temperature
-            step_top_k = sampling.top_k if cur_layer_idx == 0 else sampling.fine_top_k
-            step_top_p = sampling.top_p if cur_layer_idx == 0 else sampling.fine_top_p
+            while cur_soft_pos < target_soft_len:
+                step_pos = cur_soft_pos - 1
+                cur_layer_idx = max(0, cur_soft_pos - prefix_soft_len) % L
+                step_temp = sampling.temperature if cur_layer_idx == 0 else sampling.fine_temperature
+                step_top_k = sampling.top_k if cur_layer_idx == 0 else sampling.fine_top_k
+                step_top_p = sampling.top_p if cur_layer_idx == 0 else sampling.fine_top_p
 
-            if use_depth_ar:
-                cur_group_embs = torch.zeros(
-                    (1, G - 1, model.args.d_model),
-                    device=dev,
-                    dtype=model.Wout.weight.dtype,
-                )
-                sampled_locals: List[Tensor] = []
-                eff_layer = cur_layer_idx % model.effective_layers
-                for g_i in range(G):
-                    with torch.autocast(device_type=dev.type, enabled=False):
-                        depth_logits = model.Wout(
-                            h_t.to(model.Wout.weight.dtype),
-                            start_pos=step_pos,
-                            group_embs=cur_group_embs,
-                        ).float()
-                    constrained = model._apply_grouped_grammar_mask(
-                        depth_logits, soft_pos=cur_soft_pos
+                if use_depth_ar:
+                    cur_group_embs = torch.zeros(
+                        (1, G - 1, model.args.d_model),
+                        device=dev,
+                        dtype=model.Wout.weight.dtype,
                     )
-                    tok_g = model._sample_from_logits(
-                        constrained[:, g_i, :],
+                    sampled_locals: List[Tensor] = []
+                    eff_layer = cur_layer_idx % model.effective_layers
+                    for g_i in range(G):
+                        with torch.autocast(device_type=dev.type, enabled=False):
+                            depth_logits = model.Wout(
+                                h_t.to(model.Wout.weight.dtype),
+                                start_pos=step_pos,
+                                group_embs=cur_group_embs,
+                            ).float()
+                        constrained = model._apply_grouped_grammar_mask(
+                            depth_logits, soft_pos=cur_soft_pos
+                        )
+                        tok_g = model._sample_from_logits(
+                            constrained[:, g_i, :],
+                            temperature=step_temp,
+                            top_k=step_top_k,
+                            top_p=step_top_p,
+                            min_p=sampling.min_p,
+                        )
+                        sampled_locals.append(tok_g)
+                        if g_i < G - 1:
+                            local_k_g = (tok_g - model.token_offset).clamp(min=0) % model.codebook_size
+                            global_id_g = (
+                                model.token_offset
+                                + eff_layer * layer_stride
+                                + g_i * model.codebook_size
+                                + local_k_g
+                            )
+                            cur_group_embs[:, g_i, :] = model.embedding(global_id_g).to(
+                                dtype=cur_group_embs.dtype
+                            )
+                    local_sampled = torch.stack(sampled_locals, dim=-1)
+                else:
+                    with torch.autocast(device_type=dev.type, enabled=False):
+                        next_logits = model.Wout(
+                            h_t.to(model.Wout.weight.dtype), start_pos=step_pos
+                        ).float()
+                    constrained = model._apply_grouped_grammar_mask(next_logits, soft_pos=cur_soft_pos)
+                    local_sampled = model._sample_from_logits(
+                        constrained,
                         temperature=step_temp,
                         top_k=step_top_k,
                         top_p=step_top_p,
                         min_p=sampling.min_p,
                     )
-                    sampled_locals.append(tok_g)
-                    if g_i < G - 1:
-                        local_k_g = (tok_g - model.token_offset).clamp(min=0) % model.codebook_size
-                        global_id_g = (
-                            model.token_offset
-                            + eff_layer * layer_stride
-                            + g_i * model.codebook_size
-                            + local_k_g
-                        )
-                        cur_group_embs[:, g_i, :] = model.embedding(global_id_g).to(
-                            dtype=cur_group_embs.dtype
-                        )
-                local_sampled = torch.stack(sampled_locals, dim=-1)
+
+                next_global = model.local_to_global_ids(local_sampled, layer_idx=cur_layer_idx).unsqueeze(1)
+                generated.append(next_global)
+                cur_soft_pos += 1
+                if cur_soft_pos < target_soft_len:
+                    h_t = model._forward_backbone_last_hidden(next_global, is_prefill=False)
+
+            full_seq = torch.cat(generated, dim=1)
+            rvq_all = model.extract_rvq_tokens(full_seq)
+            tokens_per_chunk = L * G
+            new_rvq = rvq_all[prompt_chunks * tokens_per_chunk :].view(new_chunks, L, G)
+
+            if include_codec_in_timing:
+                logits_dec = vq.decode_tokens(new_rvq.to(dev))
+                new_probs = torch.sigmoid(logits_dec).detach().cpu().numpy()
+                synchronize_device(dev)
+                t_end = time.perf_counter()
             else:
-                with torch.autocast(device_type=dev.type, enabled=False):
-                    next_logits = model.Wout(
-                        h_t.to(model.Wout.weight.dtype), start_pos=step_pos
-                    ).float()
-                constrained = model._apply_grouped_grammar_mask(next_logits, soft_pos=cur_soft_pos)
-                local_sampled = model._sample_from_logits(
-                    constrained,
-                    temperature=step_temp,
-                    top_k=step_top_k,
-                    top_p=step_top_p,
-                    min_p=sampling.min_p,
-                )
-
-            next_global = model.local_to_global_ids(local_sampled, layer_idx=cur_layer_idx).unsqueeze(1)
-            generated.append(next_global)
-            cur_soft_pos += 1
-            if cur_soft_pos < target_soft_len:
-                h_t = model._forward_backbone_last_hidden(next_global, is_prefill=False)
-
-        full_seq = torch.cat(generated, dim=1)
-        rvq_all = model.extract_rvq_tokens(full_seq)
-        tokens_per_chunk = L * G
-        new_rvq = rvq_all[prompt_chunks * tokens_per_chunk :].view(new_chunks, L, G)
-
-        if include_codec_in_timing:
-            logits_dec = vq.decode_tokens(new_rvq.to(dev))
-            new_probs = torch.sigmoid(logits_dec).detach().cpu().numpy()
-            synchronize_device(dev)
-            t_end = time.perf_counter()
-        else:
-            synchronize_device(dev)
-            t_end = time.perf_counter()
-            logits_dec = vq.decode_tokens(new_rvq.to(dev))
-            new_probs = torch.sigmoid(logits_dec).detach().cpu().numpy()
-
-        model.reset_kv_cache()
+                synchronize_device(dev)
+                t_end = time.perf_counter()
+                logits_dec = vq.decode_tokens(new_rvq.to(dev))
+                new_probs = torch.sigmoid(logits_dec).detach().cpu().numpy()
+        finally:
+            model.reset_kv_cache()
 
         for slot_idx, code in enumerate(slot_codes):
             if int(code) == SLOT_CODE_EMPTY:
@@ -309,6 +321,215 @@ class SyMIcGroupedStrategy(ParadigmEvaluationStrategy):
             total_ms=(t_end - t0) * 1000.0,
             generated_bars=gen_bars,
             peak_active_kv_mib=self.active_kv_mib(target_soft_len),
+            kv_bar_trajectory_mib=traj,
+        )
+        return full_probs, telemetry
+
+    def profile_ground_truth_horizon_rollout(
+        self,
+        segment: TestSegmentItem,
+        sampling: SamplingSpec,
+        prompt_chunks: int = 32,
+    ) -> RolloutTelemetry:
+        prompt_notes = segment.prompt_5col_notes(prompt_chunks=prompt_chunks)
+        _, telemetry = self._run_rvq_rollout(
+            prompt_notes_5col=prompt_notes,
+            slot_codes=segment.slot_codes,
+            prompt_chunks=prompt_chunks,
+            total_chunks=segment.num_chunks,
+            sampling=sampling,
+            include_codec_in_timing=True,
+        )
+        return telemetry
+
+    def generate_continuation_to_midi(
+        self,
+        segment: TestSegmentItem,
+        output_16bar_midi: Path,
+        sampling: SamplingSpec,
+        prompt_chunks: int = 32,
+        seed: Optional[int] = None,
+    ) -> RolloutTelemetry:
+        if seed is not None:
+            torch.manual_seed(int(seed))
+            np.random.seed(int(seed) % (2**32 - 1))
+        prompt_notes = segment.prompt_5col_notes(prompt_chunks=prompt_chunks)
+        full_probs, telemetry = self._run_rvq_rollout(
+            prompt_notes_5col=prompt_notes,
+            slot_codes=segment.slot_codes,
+            prompt_chunks=prompt_chunks,
+            total_chunks=segment.num_chunks,
+            sampling=sampling,
+            include_codec_in_timing=True,
+        )
+        output_16bar_midi.parent.mkdir(parents=True, exist_ok=True)
+        meta = slot_codes_to_roll_meta(segment.slot_codes)
+        chunks_to_midi(full_probs, meta, output_16bar_midi)
+        return telemetry
+
+
+class SyMIcChunkStrategy(ParadigmEvaluationStrategy):
+    """Strategy for `SyMIc-Chunk` (`ChunkDepthTransformer` + `MidiVision` RVQ + 16-step Depth Head)."""
+
+    def __init__(
+        self,
+        spec: ModelCandidateSpec,
+        model: ChunkDepthTransformer,
+        vq_model: MidiVision,
+        device: torch.device,
+    ) -> None:
+        super().__init__(spec=spec, model=model, device=device)
+        self._typed_model = model
+        self._vq_model = vq_model
+
+    def count_16bar_ar_steps_and_bar_checkpoints(
+        self,
+        segment: TestSegmentItem,
+    ) -> Tuple[int, Tuple[Tuple[int, float], ...]]:
+        prefix_len = 1 + (4 if self._typed_model.use_instrument_tokens else 0)
+        traj: List[Tuple[int, float]] = []
+        for bar_mark in (4, 8, 12, 16):
+            chunks_at_bar = min(segment.num_chunks, bar_mark * CHUNKS_PER_BAR)
+            steps_at_bar = prefix_len + chunks_at_bar + (1 if bar_mark == 16 else 0)
+            traj.append((bar_mark, self.active_kv_mib(steps_at_bar - 1)))
+        total_s = prefix_len + segment.num_chunks + 1
+        return total_s, tuple(traj)
+
+    @torch.inference_mode()
+    def _run_rvq_rollout(
+        self,
+        prompt_notes_5col: np.ndarray,
+        slot_codes: Sequence[int],
+        prompt_chunks: int,
+        total_chunks: int,
+        sampling: SamplingSpec,
+        include_codec_in_timing: bool = True,
+    ) -> Tuple[np.ndarray, RolloutTelemetry]:
+        model = self._typed_model
+        vq = self._vq_model
+        dev = self._device
+        L = int(model.vq_layers)
+        G = int(model.vq_groups)
+        P = L * G
+        new_chunks = total_chunks - prompt_chunks
+        if prompt_chunks < 0:
+            raise ValueError(f"prompt_chunks must be >= 0, got {prompt_chunks}")
+        if new_chunks <= 0:
+            raise ValueError(
+                f"total_chunks ({total_chunks}) must exceed prompt_chunks ({prompt_chunks})"
+            )
+        gen_bars = float(new_chunks) / float(CHUNKS_PER_BAR)
+
+        prompt_f32 = (
+            rasterize_notes_to_chunks_float(prompt_chunks, prompt_notes_5col)
+            if prompt_chunks > 0
+            else np.zeros((0, 8, 128, 24), dtype=np.float32)
+        )
+        model.eval()
+        model.reset_kv_cache()
+
+        try:
+            synchronize_device(dev)
+            t0 = time.perf_counter()
+
+            prompt_seq = Mortm5PromptEncoder.encode_chunks_to_prompt(
+                prompt_f32,
+                vq_model=vq,
+                model=model,
+                slot_codes=slot_codes,
+                device=dev,
+            )
+            prompt_steps = int(prompt_seq.size(1))
+            target_chunk_len = prompt_steps + new_chunks
+            prefix_chunk_len = 1 + (4 if model.use_instrument_tokens else 0)
+
+            h_t = model._forward_backbone_last_hidden(prompt_seq, is_prefill=True)
+            synchronize_device(dev)
+            t_prefill = time.perf_counter()
+
+            cur_chunk_pos = prompt_steps
+            generated: List[Tensor] = [prompt_seq]
+            slot_offsets_dev = model.slot_offsets.to(device=dev, dtype=torch.long)
+
+            while cur_chunk_pos < target_chunk_len:
+                cur_step_embs = torch.zeros(
+                    (1, max(0, P - 1), model.sub_dim),
+                    device=dev,
+                    dtype=model.embedding.weight.dtype,
+                )
+                sampled_locals: List[Tensor] = []
+                for p_i in range(P):
+                    layer_idx = p_i // G
+                    step_temp = sampling.temperature if layer_idx == 0 else sampling.fine_temperature
+                    step_top_k = sampling.top_k if layer_idx == 0 else sampling.fine_top_k
+                    step_top_p = sampling.top_p if layer_idx == 0 else sampling.fine_top_p
+
+                    with torch.autocast(device_type=dev.type, enabled=False):
+                        logits_p_raw = model.Wout(
+                            h_t.to(model.Wout.weight.dtype),
+                            step_embs=cur_step_embs,
+                            target_pos=p_i,
+                        ).float()
+                    logits_p = model._apply_chunk_grammar_mask(
+                        logits_p_raw.unsqueeze(1), chunk_pos=cur_chunk_pos
+                    ).squeeze(1)
+                    tok_p = model._sample_from_logits(
+                        logits_p,
+                        temperature=step_temp,
+                        top_k=step_top_k,
+                        top_p=step_top_p,
+                        min_p=sampling.min_p,
+                    )
+                    sampled_locals.append(tok_p)
+                    if p_i < P - 1:
+                        local_k_p = (tok_p - model.token_offset).clamp(min=0) % model.codebook_size
+                        global_id_p = model.token_offset + slot_offsets_dev[p_i] + local_k_p
+                        cur_step_embs[:, p_i, :] = model.embedding(global_id_p)
+
+                local_sampled = torch.stack(sampled_locals, dim=-1)
+                next_global = model.local_to_global_ids(local_sampled).unsqueeze(1)
+                generated.append(next_global)
+                cur_chunk_pos += 1
+                if cur_chunk_pos < target_chunk_len:
+                    h_t = model._forward_backbone_last_hidden(next_global, is_prefill=False)
+
+            full_seq = torch.cat(generated, dim=1)
+            rvq_all = model.extract_rvq_tokens(full_seq)
+            new_rvq = rvq_all[prompt_chunks * P :].view(new_chunks, L, G)
+
+            if include_codec_in_timing:
+                logits_dec = vq.decode_tokens(new_rvq.to(dev))
+                new_probs = torch.sigmoid(logits_dec).detach().cpu().numpy()
+                synchronize_device(dev)
+                t_end = time.perf_counter()
+            else:
+                synchronize_device(dev)
+                t_end = time.perf_counter()
+                logits_dec = vq.decode_tokens(new_rvq.to(dev))
+                new_probs = torch.sigmoid(logits_dec).detach().cpu().numpy()
+        finally:
+            model.reset_kv_cache()
+
+        for slot_idx, code in enumerate(slot_codes):
+            if int(code) == SLOT_CODE_EMPTY:
+                new_probs[:, slot_idx * 2 : slot_idx * 2 + 2] = 0.0
+
+        full_probs = np.concatenate([prompt_f32, new_probs], axis=0)
+        gen_steps = target_chunk_len - prompt_steps
+        total_steps = target_chunk_len + 1
+        traj = tuple(
+            (b, self.active_kv_mib(prefix_chunk_len + b * CHUNKS_PER_BAR))
+            for b in (4, 8, 12, 16)
+        )
+        telemetry = RolloutTelemetry(
+            prompt_steps=prompt_steps,
+            generated_steps=gen_steps,
+            total_steps=total_steps,
+            prefill_ms=(t_prefill - t0) * 1000.0,
+            decode_ms=(t_end - t_prefill) * 1000.0,
+            total_ms=(t_end - t0) * 1000.0,
+            generated_bars=gen_bars,
+            peak_active_kv_mib=self.active_kv_mib(target_chunk_len),
             kv_bar_trajectory_mib=traj,
         )
         return full_probs, telemetry
@@ -1252,9 +1473,29 @@ def _build_remi_strategy(
     return RemiFsmCanonicalStrategy(spec=spec, model=model, device=device)
 
 
+def _build_symic_chunk_strategy(
+    spec: ModelCandidateSpec, device: torch.device
+) -> ParadigmEvaluationStrategy:
+    m_args = MORTM5Args(spec.config_path)
+    tok_key = m_args.tokenizer_key or "m4_g4l4"
+    tok_info = TOKENIZER_CONFIGS[tok_key]
+    vq_ckpt = spec.vq_checkpoint_path or tok_info["ckpt"]
+
+    vq_args = MORTM5Args(tok_info["config"])
+    vq_model = MidiVision(vq_args, sync_codebook=False).to(device).eval()
+    _load_state_dict_into(vq_model, vq_ckpt)
+
+    model = build_mortm5_ablation_model(m_args).to(device).eval()
+    _load_state_dict_into(model, spec.checkpoint_path)
+    if not isinstance(model, ChunkDepthTransformer):
+        raise TypeError(f"Expected ChunkDepthTransformer for {spec.key}, got {type(model).__name__}")
+    return SyMIcChunkStrategy(spec=spec, model=model, vq_model=vq_model, device=device)
+
+
 def create_default_strategy_registry() -> ParadigmStrategyRegistry:
     registry = ParadigmStrategyRegistry()
     registry.register("grouped", _build_symic_grouped_strategy)
+    registry.register("chunk", _build_symic_chunk_strategy)
     registry.register("octuple", _build_octuple_strategy)
     registry.register("remi", _build_remi_strategy)
     return registry

@@ -88,6 +88,11 @@ _MORTM5_PRESET_ALIASES: Dict[str, str] = {
     "8": "m4_grouped_separated",
     "symic": "symic_g4l4_160m",
     "symic_160m": "symic_g4l4_160m",
+    "symic_600m": "symic_g4l4_600m",
+    "mortm5_symic_g4l4_600m": "symic_g4l4_600m",
+    "symic_chunk": "symic_chunk_600m",
+    "symic_chunk_600m": "symic_chunk_600m",
+    "mortm5_symic_chunk_600m": "symic_chunk_600m",
     "octuple": "octuple_160m",
     "octuple_mmt": "octuple_160m",
     "remi": "remi_160m",
@@ -104,6 +109,8 @@ _MORTM5_ABLATION_SUBDIR_MAP: Dict[str, str] = {
     "#7": "7", "7": "7", "m4_grouped_shared": "7", "mortm5_m4_grouped_shared": "7",
     "#8": "8", "8": "8", "m4_grouped_separated": "8", "mortm5_m4_grouped_separated": "8",
     "symic": "symic_g4l4_160m", "symic_160m": "symic_g4l4_160m", "symic_g4l4_160m": "symic_g4l4_160m", "mortm5_symic_g4l4_160m": "symic_g4l4_160m",
+    "symic_600m": "symic_g4l4_600m", "symic_g4l4_600m": "symic_g4l4_600m", "mortm5_symic_g4l4_600m": "symic_g4l4_600m",
+    "symic_chunk": "symic_chunk_600m", "symic_chunk_600m": "symic_chunk_600m", "mortm5_symic_chunk_600m": "symic_chunk_600m",
     "octuple": "octuple_160m", "octuple_mmt": "octuple_160m", "octuple_160m": "octuple_160m", "mortm5_octuple_mmt_160m": "octuple_160m",
     "remi": "remi_160m", "multitrack_remi": "remi_160m", "remi_160m": "remi_160m",
     "mortm5_remi_160m": "remi_160m", "mortm5_multitrack_remi_160m": "remi_160m",
@@ -150,6 +157,57 @@ MORTM5_SYMIC_MAIN_PRESETS: Dict[str, Dict[str, Any]] = {
         "dim_feedforward": 3072,
         "dropout": 0.1,
         "position_length": 518,
+        "norm_type": "rmsnorm",
+        "use_rope": True,
+        "use_silu": True,
+        "use_bias": False,
+        "use_moe_decoder": False,
+    },
+    "symic_g4l4_600m": {
+        "name": "MORTM5_SyMIc_G4L4_600M",
+        "tokenizer_key": "m4_g4l4",
+        "model_mode": "grouped",
+        "separate_rvq_layers": True,
+        "use_instrument_tokens": True,
+        "token_offset": 133,
+        "vocab_size": 32901,
+        "vq_groups": 4,
+        "vq_layers": 4,
+        "encoder_layer": 4,
+        "encoder_wout": 128,
+        "codebook_size": 2048,
+        "d_model": 1536,
+        "d_layer": 22,
+        "num_heads": 24,
+        "dim_feedforward": 4096,
+        "dropout": 0.0,
+        "position_length": 518,
+        "norm_type": "rmsnorm",
+        "use_rope": True,
+        "use_silu": True,
+        "use_bias": False,
+        "use_moe_decoder": False,
+    },
+    "symic_chunk_600m": {
+        "name": "MORTM5_SyMIc_Chunk_600M",
+        "tokenizer_key": "m4_g4l4",
+        "model_mode": "chunk",
+        "separate_rvq_layers": True,
+        "use_instrument_tokens": True,
+        "token_offset": 133,
+        "vocab_size": 32901,
+        "vq_groups": 4,
+        "vq_layers": 4,
+        "encoder_layer": 4,
+        "encoder_wout": 128,
+        "codebook_size": 2048,
+        "d_model": 1536,
+        "d_layer": 22,
+        "num_heads": 24,
+        "dim_feedforward": 4096,
+        "dropout": 0.0,
+        "position_length": 134,
+        "depth_layers": 4,
         "norm_type": "rmsnorm",
         "use_rope": True,
         "use_silu": True,
@@ -380,9 +438,9 @@ class MORTM5Args(MORTMArgs):
             self.position_length = 4096
 
         self.model_mode: str = str(data.get("model_mode", "flat"))
-        if self.model_mode not in ("flat", "grouped", "octuple", "remi"):
+        if self.model_mode not in ("flat", "grouped", "chunk", "octuple", "remi"):
             raise ValueError(
-                f"model_mode must be 'flat', 'grouped', 'octuple', or 'remi', got {self.model_mode}"
+                f"model_mode must be 'flat', 'grouped', 'chunk', 'octuple', or 'remi', got {self.model_mode}"
             )
 
         self.octuple_attr_sizes: tuple[int, ...] = tuple(
@@ -428,6 +486,8 @@ class MORTM5Args(MORTMArgs):
             return 1
         if self.model_mode == "octuple":
             return int(self.tuple_size)
+        if self.model_mode == "chunk":
+            return int(self.vq_layers) * int(self.vq_groups)
         return int(self.vq_groups)
 
     def recompute_vocab(self) -> int:

@@ -384,8 +384,8 @@ class MORTM5MemmapDataset(Dataset):
         eos_token_id: int = EOS_TOKEN_ID,
     ):
         super().__init__()
-        if mode not in ("flat", "grouped"):
-            raise ValueError(f"mode must be 'flat' or 'grouped', got {mode}")
+        if mode not in ("flat", "grouped", "chunk"):
+            raise ValueError(f"mode must be 'flat', 'grouped', or 'chunk', got {mode}")
         if bos_eos_mode not in ("always", "song_boundary", "none"):
             raise ValueError(f"bos_eos_mode must be 'always', 'song_boundary', or 'none', got {bos_eos_mode}")
 
@@ -540,7 +540,12 @@ class MORTM5MemmapDataset(Dataset):
                 np.where(slots_i64 == -1, slot_code_to_token_id(-1), 3 + slots_i64),
             ).astype(np.int64, copy=False)
 
-        self._unit_width = 1 if self.mode == "flat" else self.vq_groups
+        if self.mode == "flat":
+            self._unit_width = 1
+        elif self.mode == "chunk":
+            self._unit_width = self.tokens_per_chunk
+        else:
+            self._unit_width = self.vq_groups
         self._bos_arr = np.full(self._unit_width, self.bos_token_id, dtype=np.int64)
         self._eos_arr = np.full(self._unit_width, self.eos_token_id, dtype=np.int64)
 
@@ -637,6 +642,8 @@ class MORTM5MemmapDataset(Dataset):
             if mode == "grouped":
                 usable_soft = max(args.vq_layers, int(args.position_length) - reserved_units)
                 max_chunks = max(1, usable_soft // int(args.vq_layers))
+            elif mode == "chunk":
+                max_chunks = max(1, int(args.position_length) - reserved_units)
             else:
                 tok_per_chunk = int(args.vq_groups) * int(args.vq_layers)
                 usable_flat = max(tok_per_chunk, int(args.position_length) - reserved_units)
@@ -1140,8 +1147,8 @@ def mortm5_collate_fn(
     from torch.nn.utils.rnn import pad_sequence
 
     norm_mode = str(mode).strip().lower()
-    if norm_mode not in ("flat", "grouped", "octuple", "remi"):
-        raise ValueError(f"mode must be 'flat', 'grouped', 'octuple', or 'remi', got {mode!r}")
+    if norm_mode not in ("flat", "grouped", "chunk", "octuple", "remi"):
+        raise ValueError(f"mode must be 'flat', 'grouped', 'chunk', 'octuple', or 'remi', got {mode!r}")
     if not batch:
         raise ValueError("mortm5_collate_fn received an empty batch.")
 

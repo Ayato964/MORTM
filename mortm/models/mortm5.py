@@ -269,12 +269,28 @@ class _BaseMORTM5Transformer(nn.Module):
                 f"{self.token_offset + self.rvq_vocab_size})."
             )
 
+    accepts_training_targets: bool = False
+
     @property
     def step_unit_width(self) -> int:
         return 1
 
     def format_training_targets(self, targets: Tensor, ignore_index: int = PAD_TOKEN_ID) -> Tensor:
         return targets.reshape(-1).long()
+
+    @torch.no_grad()
+    def compute_rvq_layer_loss_stats(
+        self,
+        logits_flat: Tensor,
+        target_flat: Tensor,
+        batch_size: int = 1,
+        ignore_index: int = PAD_TOKEN_ID,
+    ) -> Optional[Tuple[Tensor, Tensor]]:
+        """
+        検証バッチの `(logits_flat, target_flat)` から RVQ 各層 `l = 0..vq_layers-1` の
+        `(loss_sums_f64 [L], token_counts_i64 [L])` を算出する。非RVQモデルでは `None` を返す。
+        """
+        return None
 
     def _resolve_init_device(self) -> torch.device:
         return (
@@ -704,6 +720,39 @@ class AblationTransformer1(_BaseMORTM5Transformer):
             score = score.squeeze(0)
         return score
 
+    @torch.no_grad()
+    def compute_rvq_layer_loss_stats(
+        self,
+        logits_flat: Tensor,
+        target_flat: Tensor,
+        batch_size: int = 1,
+        ignore_index: int = PAD_TOKEN_ID,
+    ) -> Optional[Tuple[Tensor, Tensor]]:
+        B = max(1, int(batch_size))
+        G = self.vq_groups
+        L = self.vq_layers
+        if target_flat.numel() == 0 or target_flat.numel() % B != 0:
+            return None
+        S = target_flat.numel() // B
+        ce = F.cross_entropy(
+            logits_flat.float(), target_flat, ignore_index=ignore_index, reduction="none"
+        ).view(B, S)
+        tgt_2d = target_flat.view(B, S)
+        is_rvq = (tgt_2d != ignore_index) & (tgt_2d >= self.token_offset)
+        row_rvq_cnt = is_rvq.to(torch.long).sum(dim=1, keepdim=True)
+        start_ord = (-row_rvq_cnt) % (L * G)
+        rvq_ord = (is_rvq.to(torch.long).cumsum(dim=1) - 1 + start_ord).clamp(min=0)
+        layer_map = (rvq_ord // G) % L
+        acc_dtype = torch.float64 if logits_flat.device.type in ("cuda", "cpu") else torch.float32
+        zero_ce = torch.zeros_like(ce, dtype=acc_dtype)
+        loss_sums = torch.zeros(L, device=logits_flat.device, dtype=acc_dtype)
+        tok_counts = torch.zeros(L, device=logits_flat.device, dtype=torch.long)
+        for l_idx in range(L):
+            mask_l = is_rvq & (layer_map == l_idx)
+            loss_sums[l_idx] = torch.where(mask_l, ce.to(acc_dtype), zero_ce).sum()
+            tok_counts[l_idx] = mask_l.to(torch.long).sum()
+        return loss_sums, tok_counts
+
 
 class AblationTransformer2(_BaseMORTM5Transformer):
     """
@@ -718,6 +767,8 @@ class AblationTransformer2(_BaseMORTM5Transformer):
     - 出力 score:
       * `[B, S, G, group_vocab_size]` (ここで `group_vocab_size = token_offset + K`)
     """
+
+    accepts_training_targets: bool = True
 
     def __init__(self, args: MORTM5Args, progress=None):
         super().__init__(args=args, progress=progress)
@@ -1420,6 +1471,616 @@ class AblationTransformer2(_BaseMORTM5Transformer):
                 # [B, S, G * group_vocab_size] -> [B, S, G, group_vocab_size] に分割し、Gグループ分のロジットを並列出力
                 score = score.reshape(batch, tgt_len, self.vq_groups, self.group_vocab_size)
         return score
+
+    @torch.no_grad()
+    def compute_rvq_layer_loss_stats(
+        self,
+        logits_flat: Tensor,
+        target_flat: Tensor,
+        batch_size: int = 1,
+        ignore_index: int = PAD_TOKEN_ID,
+    ) -> Optional[Tuple[Tensor, Tensor]]:
+        B = max(1, int(batch_size))
+        G = self.vq_groups
+        L = self.vq_layers
+        if target_flat.numel() == 0 or target_flat.numel() % (B * G) != 0:
+            return None
+        S = target_flat.numel() // (B * G)
+        ce = F.cross_entropy(
+            logits_flat.float(), target_flat, ignore_index=ignore_index, reduction="none"
+        ).view(B, S, G)
+        tgt_3d = target_flat.view(B, S, G)
+        is_rvq = (tgt_3d != ignore_index) & (tgt_3d >= self.token_offset)
+        step_is_rvq = is_rvq.any(dim=-1)
+        row_rvq_steps = step_is_rvq.to(torch.long).sum(dim=1, keepdim=True)
+        start_step = (-row_rvq_steps) % L
+        step_ord = (step_is_rvq.to(torch.long).cumsum(dim=1) - 1 + start_step).clamp(min=0)
+        layer_map = (step_ord % L).unsqueeze(-1)
+        acc_dtype = torch.float64 if logits_flat.device.type in ("cuda", "cpu") else torch.float32
+        zero_ce = torch.zeros_like(ce, dtype=acc_dtype)
+        loss_sums = torch.zeros(L, device=logits_flat.device, dtype=acc_dtype)
+        tok_counts = torch.zeros(L, device=logits_flat.device, dtype=torch.long)
+        for l_idx in range(L):
+            mask_l = is_rvq & (layer_map == l_idx)
+            loss_sums[l_idx] = torch.where(mask_l, ce.to(acc_dtype), zero_ce).sum()
+            tok_counts[l_idx] = mask_l.to(torch.long).sum()
+        return loss_sums, tok_counts
+
+
+class ChunkDepthTransformer(_BaseMORTM5Transformer):
+    """
+    1チャンク (`P = L * G` トークン、標準 16 トークン) を 1 ステップとしてメインデコーダに入力し、
+    出力されたチャンク文脈ベクトル `h_c` (`[B, S_chunk, d_model]`) から `DecodeChunkDepthHead` の
+    16ステップ因果 Depth Transformer によって `L0(g0..3) -> L1(g0..3) -> L2(g0..3) -> L3(g0..3)` を
+    順次自己回帰予測するモデル (`model_mode="chunk"`).
+
+    - チャンク入力集約:
+      各トークンを `sub_dim = d_model // P` 次元の学習可能 Embedding に引き、16個を直交 Concatenate
+      (`[B, S_chunk, d_model]`) した上で `chunk_proj` (`Linear(d_model, d_model)`) により混合する。
+      これにより加算重畳による `L0` の信号希釈をゼロにしつつ、メインバックボーンの系列長を `1/L` (16小節 = 134 steps) に短縮する。
+    """
+
+    accepts_training_targets: bool = True
+
+    def __init__(self, args: MORTM5Args, progress=None):
+        super().__init__(args=args, progress=progress)
+        if self.token_offset <= PAD_TOKEN_ID:
+            raise ValueError(
+                f"ChunkDepthTransformer requires token_offset > PAD_TOKEN_ID ({PAD_TOKEN_ID}), "
+                f"got {self.token_offset}."
+            )
+        if args.d_model % self.tokens_per_chunk != 0:
+            raise ValueError(
+                f"ChunkDepthTransformer requires d_model ({args.d_model}) to be divisible by "
+                f"tokens_per_chunk ({self.vq_layers} * {self.vq_groups} = {self.tokens_per_chunk})."
+            )
+        self.sub_dim: int = int(args.d_model) // self.tokens_per_chunk
+        self.group_vocab_size: int = self.token_offset + self.codebook_size
+
+        device = self._resolve_init_device()
+
+        if self.separate_rvq_layers:
+            slot_indices = torch.arange(self.tokens_per_chunk, device=device, dtype=torch.long)
+        else:
+            slot_indices = torch.arange(self.tokens_per_chunk, device=device, dtype=torch.long) % self.vq_groups
+        self.register_buffer(
+            "slot_offsets",
+            slot_indices * self.codebook_size,
+            persistent=False,
+        )
+
+        pad_idx = PAD_TOKEN_ID if self.token_offset > 0 else None
+        self.embedding = nn.Embedding(args.vocab_size, self.sub_dim, padding_idx=pad_idx).to(device)
+        self.chunk_proj = nn.Linear(
+            args.d_model, args.d_model, bias=bool(getattr(args, "use_bias", False))
+        ).to(device)
+        self.decoder = MORTMDecoder(args=args, progress=progress).to(device)
+        self.Wout = DecodeChunkDepthHead(args).to(device)
+        self.wout = self.Wout
+        if bool(getattr(args, "freeze_backbone", False)):
+            self.freeze_backbone()
+
+    def freeze_backbone(self) -> None:
+        for p in self.embedding.parameters():
+            p.requires_grad_(False)
+        for p in self.chunk_proj.parameters():
+            p.requires_grad_(False)
+        for p in self.decoder.parameters():
+            p.requires_grad_(False)
+        for p in self.Wout.parameters():
+            p.requires_grad_(True)
+
+    @property
+    def step_unit_width(self) -> int:
+        return self.tokens_per_chunk
+
+    def format_training_targets(self, targets: Tensor, ignore_index: int = PAD_TOKEN_ID) -> Tensor:
+        return self.to_local_targets(targets, ignore_index=ignore_index).reshape(-1).long()
+
+    def to_global_ids(self, x: Tensor) -> Tensor:
+        """
+        `[..., P]` (`P = L * G`) のトークンテンソルを Embedding テーブル上のグローバルID `[0, vocab_size)` に正規化する。
+        """
+        x = x.to(dtype=torch.long)
+        offsets = self.slot_offsets.to(device=x.device, dtype=torch.long)
+        if self.token_offset > 0:
+            is_rvq = x >= self.token_offset
+            u = x.clamp(min=self.token_offset) - self.token_offset
+            local_k = u % self.codebook_size
+            global_id = self.token_offset + offsets + local_k
+            special_id = x.clamp(min=0)
+            return torch.where(is_rvq, global_id, special_id)
+        u = x.clamp(min=0)
+        local_k = u % self.codebook_size
+        return offsets + local_k
+
+    def _aggregate_chunk_embeddings(self, x: Tensor) -> Tensor:
+        """
+        `[..., P]` のトークン列を `sub_dim = d_model // P` の Embedding `[..., P, sub_dim]` に引き、
+        16個を Concatenate (`[..., d_model]`) した上で `chunk_proj` により混合して返す。
+        """
+        x_global = self.to_global_ids(x)
+        sub_emb = self.embedding(x_global)  # [..., P, sub_dim]
+        cat_emb = sub_emb.reshape(*x.shape[:-1], self.args.d_model)
+        return self.chunk_proj(cat_emb.to(dtype=self.chunk_proj.weight.dtype))
+
+    def _extract_shifted_chunk_embeddings(self, target_tokens: Tensor) -> Tensor:
+        """
+        `target_tokens` (`[B, S, P]` または `[B, P]`) から Depth Transformer の位置 `1..P-1` に入力する
+        確定済みトークン `0..P-2` のサブ埋め込み `[..., P-1, sub_dim]` を取得する。
+        特殊トークン行 (`<PAD>`, `<INST_...>`, `<EOS>`) では自己コピー漏洩を防ぐためゼロマスクする。
+        """
+        global_ids = self.to_global_ids(target_tokens).clamp(min=0)
+        shifted_embs = self.embedding(global_ids[..., :-1])
+        if self.token_offset > 0:
+            rvq_mask = (target_tokens[..., :-1] >= self.token_offset).unsqueeze(-1)
+            shifted_embs = shifted_embs * rvq_mask.to(dtype=shifted_embs.dtype)
+        return shifted_embs
+
+    def to_local_targets(self, targets: Tensor, ignore_index: int = PAD_TOKEN_ID) -> Tensor:
+        """
+        教師ラベルを出力ロジット `[..., P, group_vocab_size]` に対応するローカルクラスID `[..., P]`
+        (値域 `[0, token_offset + K)`) に変換する。
+        """
+        P = self.tokens_per_chunk
+        if targets.dim() == 2:
+            if targets.size(1) % P != 0:
+                raise ValueError(
+                    f"to_local_targets received 2D targets of shape {tuple(targets.shape)}, "
+                    f"whose length {targets.size(1)} is not divisible by tokens_per_chunk ({P})."
+                )
+            targets = targets.reshape(targets.size(0), targets.size(1) // P, P)
+        elif targets.dim() != 3 or targets.size(-1) != P:
+            raise ValueError(
+                f"to_local_targets expects targets of shape [B, S, {P}] or [B, S * {P}], "
+                f"got {tuple(targets.shape)}."
+            )
+
+        targets = targets.to(dtype=torch.long)
+        if self.token_offset > 0:
+            is_pad = targets <= 0
+            is_rvq = targets >= self.token_offset
+            u = targets.clamp(min=self.token_offset) - self.token_offset
+            local_k = u % self.codebook_size
+            local_cls = self.token_offset + local_k
+            out = torch.where(is_rvq, local_cls, targets.clamp(min=0))
+            return torch.where(is_pad, torch.full_like(targets, ignore_index), out)
+        is_valid = targets >= 0
+        u = targets.clamp(min=0)
+        local_k = u % self.codebook_size
+        return torch.where(is_valid, local_k, torch.full_like(targets, ignore_index))
+
+    def local_to_global_ids(self, local_ids: Tensor) -> Tensor:
+        """
+        チャンク内の予測ローカルクラスID `[..., P]` (値域 `[0, token_offset + K)`) を
+        グローバルID `[..., P]` に逆変換する。
+        """
+        local_ids = local_ids.to(dtype=torch.long)
+        offsets = self.slot_offsets.to(device=local_ids.device, dtype=torch.long)
+        if self.token_offset > 0:
+            is_rvq = local_ids >= self.token_offset
+            v = local_ids.clamp(min=self.token_offset) - self.token_offset
+            local_k = v % self.codebook_size
+            global_id = self.token_offset + offsets + local_k
+            return torch.where(is_rvq, global_id, local_ids.clamp(min=0))
+        v = local_ids.clamp(min=0)
+        local_k = v % self.codebook_size
+        return offsets + local_k
+
+    def build_prefix_tokens(
+        self,
+        slot_codes: Optional[Union[Sequence[int], np.ndarray, Tensor]] = None,
+        batch_size: int = 1,
+        device: Optional[torch.device] = None,
+    ) -> Tensor:
+        """
+        `<BOS>*P` (+ `use_instrument_tokens=True` の場合は `[Slot0]*P .. [Slot3]*P`) の初期プレフィックス
+        `[B, prefix_chunk_len, P]` を構築する。
+        """
+        if device is None:
+            device = self.embedding.weight.device
+        prefix_tokens = [BOS_TOKEN_ID]
+        if self.use_instrument_tokens:
+            prefix_tokens.extend(self._slot_codes_to_token_list(slot_codes))
+        t = torch.tensor(prefix_tokens, dtype=torch.long, device=device).unsqueeze(-1).expand(-1, self.tokens_per_chunk)
+        return t.unsqueeze(0).expand(batch_size, -1, -1).contiguous()
+
+    def _apply_chunk_grammar_mask(self, logits: Tensor, chunk_pos: int) -> Tensor:
+        masked = torch.full_like(logits, float("-inf"))
+        prefix_chunk_len = 1 + (NUM_SLOT_TOKENS if self.use_instrument_tokens else 0)
+
+        if self.use_instrument_tokens and 1 <= chunk_pos < prefix_chunk_len:
+            slot_idx = chunk_pos - 1
+            if slot_idx == 0:
+                masked[..., INST_DRUMS_TOKEN_ID] = logits[..., INST_DRUMS_TOKEN_ID]
+                masked[..., INST_EMPTY_TOKEN_ID] = logits[..., INST_EMPTY_TOKEN_ID]
+            else:
+                masked[..., INST_PROGRAM_OFFSET:INST_DRUMS_TOKEN_ID] = logits[..., INST_PROGRAM_OFFSET:INST_DRUMS_TOKEN_ID]
+                masked[..., INST_EMPTY_TOKEN_ID] = logits[..., INST_EMPTY_TOKEN_ID]
+            return masked
+
+        low = self.token_offset
+        high = low + self.codebook_size
+        masked[..., low:high] = logits[..., low:high]
+        return masked
+
+    def _forward_backbone_last_hidden(self, x: Tensor, is_prefill: bool) -> Tensor:
+        if is_prefill:
+            batch, tgt_len, _ = x.size()
+            if self.token_offset > 0:
+                padding_mask = (x != PAD_TOKEN_ID).any(dim=-1)
+            else:
+                padding_mask = (x >= 0).any(dim=-1)
+            x_emb = self._aggregate_chunk_embeddings(x).to(dtype=torch.bfloat16)
+            x_unpadded, indices, cu_seqlens, max_s, _ = unpad_input(x_emb, padding_mask)
+            with torch.autocast(device_type=x_unpadded.device.type, dtype=torch.bfloat16):
+                out = self.decoder(
+                    tgt=x_unpadded,
+                    tgt_is_causal=True,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=max_s,
+                    batch_size=batch,
+                    indices=indices,
+                    is_save_cache=True,
+                )
+            out = pad_input(out, indices, batch, tgt_len)
+            return out[:, -1, :]
+
+        if x.dim() == 3:
+            x = x.squeeze(1)
+        x_emb = self._aggregate_chunk_embeddings(x).to(dtype=torch.bfloat16)
+        with torch.autocast(device_type=x_emb.device.type, dtype=torch.bfloat16):
+            out = self.decoder(
+                tgt=x_emb,
+                tgt_is_causal=True,
+                cu_seqlens=None,
+                max_seqlen=None,
+                batch_size=None,
+                indices=None,
+                is_save_cache=True,
+            )
+        return out
+
+    @torch.inference_mode()
+    def generate(
+        self,
+        num_chunks: int = 8,
+        prompt: Optional[Tensor] = None,
+        slot_codes: Optional[Union[Sequence[int], np.ndarray, Tensor]] = None,
+        batch_size: int = 1,
+        temperature: float = 1.0,
+        top_k: int = 0,
+        top_p: float = 1.0,
+        min_p: float = 0.0,
+        append_eos: bool = True,
+        return_flat: bool = False,
+        repetition_penalty: float = 1.0,
+        repetition_window: int = 24,
+        fine_temperature: Optional[float] = None,
+        fine_top_k: Optional[int] = None,
+        fine_top_p: Optional[float] = None,
+        return_logprobs: bool = False,
+    ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
+        if num_chunks <= 0:
+            raise ValueError(f"num_chunks must be positive, got {num_chunks}")
+        P = self.tokens_per_chunk
+        G = self.vq_groups
+        device = self.embedding.weight.device
+        if prompt is None:
+            seq = self.build_prefix_tokens(slot_codes=slot_codes, batch_size=batch_size, device=device)
+        else:
+            seq = prompt.to(device=device, dtype=torch.long)
+            if seq.dim() == 2:
+                if seq.size(1) % P != 0:
+                    raise ValueError(
+                        f"2D prompt length ({seq.size(1)}) must be divisible by tokens_per_chunk ({P})."
+                    )
+                seq = seq.reshape(seq.size(0), seq.size(1) // P, P)
+            elif seq.dim() != 3 or seq.size(-1) != P:
+                raise ValueError(f"Expected prompt of shape [B, S_chunk, {P}], got {tuple(seq.shape)}.")
+            if self.token_offset > 0 and bool((seq == PAD_TOKEN_ID).any().item()):
+                raise ValueError(
+                    "ChunkDepthTransformer.generate received PAD_TOKEN_ID inside prompt; "
+                    "prompts must not contain padding chunks."
+                )
+
+        prefix_chunk_len = 1 + (NUM_SLOT_TOKENS if self.use_instrument_tokens else 0)
+        target_chunk_len = prefix_chunk_len + num_chunks
+        if seq.size(1) >= target_chunk_len:
+            out_s = seq.reshape(seq.size(0), -1) if return_flat else seq
+            if return_logprobs:
+                return out_s, torch.empty((seq.size(0), 0, P), dtype=torch.float32, device=device)
+            return out_s
+
+        recent_l0: list[Tensor] = []
+        if repetition_penalty > 1.0 and seq.size(1) > prefix_chunk_len:
+            prompt_rvq_local = self.to_local_targets(seq[:, prefix_chunk_len:, :])
+            for c_pos in range(prompt_rvq_local.size(1)):
+                recent_l0.append(prompt_rvq_local[:, c_pos, :G])
+
+        was_training = self.training
+        self.eval()
+        self.reset_kv_cache()
+        try:
+            h_t = self._forward_backbone_last_hidden(seq, is_prefill=True)
+
+            cur_chunk_pos = seq.size(1)
+            generated = [seq]
+            generated_lps: list[Tensor] = []
+            slot_offsets_dev = self.slot_offsets.to(device=device, dtype=torch.long)
+
+            while cur_chunk_pos < target_chunk_len:
+                if self.use_instrument_tokens and 1 <= cur_chunk_pos < prefix_chunk_len:
+                    with torch.autocast(device_type=h_t.device.type, enabled=False):
+                        logits_inst_raw = self.Wout(
+                            h_t.to(self.Wout.weight.dtype), target_pos=0
+                        ).float()
+                    constrained = self._apply_chunk_grammar_mask(
+                        logits_inst_raw.unsqueeze(1), chunk_pos=cur_chunk_pos
+                    ).squeeze(1)
+                    if return_logprobs:
+                        inst_tok, inst_lp = self._sample_from_logits(
+                            constrained,
+                            temperature=temperature,
+                            top_k=top_k,
+                            top_p=top_p,
+                            min_p=min_p,
+                            return_logprobs=True,
+                        )
+                        generated_lps.append(inst_lp[:, None, None].expand(-1, 1, P).contiguous())
+                    else:
+                        inst_tok = self._sample_from_logits(
+                            constrained,
+                            temperature=temperature,
+                            top_k=top_k,
+                            top_p=top_p,
+                            min_p=min_p,
+                        )
+                    next_global = inst_tok[:, None, None].expand(-1, 1, P).contiguous()
+                else:
+                    cur_step_embs = torch.zeros(
+                        (seq.size(0), max(0, P - 1), self.sub_dim),
+                        device=device,
+                        dtype=self.embedding.weight.dtype,
+                    )
+                    sampled_locals: list[Tensor] = []
+                    sampled_step_lps: list[Tensor] = []
+
+                    for p_i in range(P):
+                        layer_idx = p_i // G
+                        group_idx = p_i % G
+                        if layer_idx == 0:
+                            step_temp = temperature
+                            step_top_k = top_k
+                            step_top_p = top_p
+                        else:
+                            step_temp = fine_temperature if fine_temperature is not None else temperature
+                            step_top_k = fine_top_k if fine_top_k is not None else top_k
+                            step_top_p = fine_top_p if fine_top_p is not None else top_p
+
+                        with torch.autocast(device_type=h_t.device.type, enabled=False):
+                            logits_p_raw = self.Wout(
+                                h_t.to(self.Wout.weight.dtype),
+                                step_embs=cur_step_embs,
+                                target_pos=p_i,
+                            ).float()
+                        logits_p = self._apply_chunk_grammar_mask(
+                            logits_p_raw.unsqueeze(1), chunk_pos=cur_chunk_pos
+                        ).squeeze(1)
+
+                        if layer_idx == 0 and repetition_penalty > 1.0 and recent_l0:
+                            win = recent_l0[-max(1, int(repetition_window)) :]
+                            for b_i in range(logits_p.size(0)):
+                                counts: dict[int, int] = {}
+                                for past_t in win:
+                                    tid = int(past_t[b_i, group_idx].item())
+                                    if tid >= self.token_offset:
+                                        counts[tid] = counts.get(tid, 0) + 1
+                                for tid, cnt in counts.items():
+                                    pen = float(repetition_penalty) ** min(cnt, 4)
+                                    val = logits_p[b_i, tid]
+                                    logits_p[b_i, tid] = val / pen if val > 0 else val * pen
+
+                        if return_logprobs:
+                            tok_p, lp_p = self._sample_from_logits(
+                                logits_p,
+                                temperature=step_temp,
+                                top_k=step_top_k,
+                                top_p=step_top_p,
+                                min_p=min_p,
+                                return_logprobs=True,
+                            )
+                            sampled_step_lps.append(lp_p)
+                        else:
+                            tok_p = self._sample_from_logits(
+                                logits_p,
+                                temperature=step_temp,
+                                top_k=step_top_k,
+                                top_p=step_top_p,
+                                min_p=min_p,
+                            )
+                        sampled_locals.append(tok_p)
+                        if p_i < P - 1:
+                            local_k_p = (tok_p - self.token_offset).clamp(min=0) % self.codebook_size
+                            global_id_p = self.token_offset + slot_offsets_dev[p_i] + local_k_p
+                            cur_step_embs[:, p_i, :] = self.embedding(global_id_p)
+
+                    local_sampled = torch.stack(sampled_locals, dim=-1)  # [B, P]
+                    if repetition_penalty > 1.0:
+                        recent_l0.append(local_sampled[:, :G])
+                    if return_logprobs:
+                        generated_lps.append(torch.stack(sampled_step_lps, dim=-1).unsqueeze(1))
+                    next_global = self.local_to_global_ids(local_sampled).unsqueeze(1)  # [B, 1, P]
+
+                generated.append(next_global)
+                cur_chunk_pos += 1
+                if cur_chunk_pos < target_chunk_len:
+                    h_t = self._forward_backbone_last_hidden(next_global, is_prefill=False)
+
+            if append_eos and self.token_offset > EOS_TOKEN_ID:
+                eos_chunk = torch.full(
+                    (seq.size(0), 1, P), EOS_TOKEN_ID, dtype=torch.long, device=device
+                )
+                generated.append(eos_chunk)
+            full_seq = torch.cat(generated, dim=1)
+            out_seq = full_seq.reshape(full_seq.size(0), -1) if return_flat else full_seq
+            if return_logprobs:
+                full_lps = (
+                    torch.cat(generated_lps, dim=1)
+                    if generated_lps
+                    else torch.empty((seq.size(0), 0, P), dtype=torch.float32, device=device)
+                )
+                return out_seq, full_lps
+            return out_seq
+        finally:
+            self.reset_kv_cache()
+            if was_training:
+                self.train()
+
+    def forward(
+        self,
+        x: Tensor,
+        padding_mask: Optional[Tensor] = None,
+        is_causal: bool = True,
+        is_save_cache: bool = False,
+        targets: Optional[Tensor] = None,
+        step_embs: Optional[Tensor] = None,
+    ) -> Tensor:
+        if not is_save_cache and self._has_active_kv_cache():
+            self.reset_kv_cache()
+
+        P = self.tokens_per_chunk
+        is_step_decode = (
+            padding_mask is None
+            and is_save_cache
+            and self._has_active_kv_cache()
+            and (
+                (x.dim() == 2 and x.size(1) == P)
+                or (x.dim() == 3 and x.size(1) == 1 and x.size(2) == P)
+            )
+        )
+
+        if is_step_decode:
+            keep_seq_dim = (x.dim() == 3)
+            if keep_seq_dim:
+                x = x.squeeze(1)  # [B, P]
+            x_emb = self._aggregate_chunk_embeddings(x).to(dtype=torch.bfloat16)
+            with torch.autocast(device_type=x_emb.device.type, dtype=torch.bfloat16):
+                out = self.decoder(
+                    tgt=x_emb,
+                    tgt_is_causal=is_causal,
+                    cu_seqlens=None,
+                    max_seqlen=None,
+                    batch_size=None,
+                    indices=None,
+                    is_save_cache=True,
+                )
+            if keep_seq_dim:
+                out = out.unsqueeze(1)
+            with torch.autocast(device_type=out.device.type, enabled=False):
+                eff_step_embs = step_embs
+                if eff_step_embs is None and targets is not None:
+                    tgt_step = (
+                        targets.reshape(x.size(0), 1, P)
+                        if keep_seq_dim
+                        else targets.reshape(x.size(0), P)
+                    )
+                    eff_step_embs = self._extract_shifted_chunk_embeddings(tgt_step)
+                score: Tensor = self.Wout(
+                    out.to(self.Wout.weight.dtype),
+                    step_embs=eff_step_embs,
+                ).float()
+            return score
+
+        if x.dim() == 2:
+            if x.size(1) % P != 0:
+                raise ValueError(
+                    f"ChunkDepthTransformer received 2D input of shape {tuple(x.shape)}, whose length {x.size(1)} "
+                    f"is not divisible by tokens_per_chunk ({P})."
+                )
+            x = x.reshape(x.size(0), x.size(1) // P, P)
+        elif x.dim() != 3 or x.size(-1) != P:
+            raise ValueError(
+                f"ChunkDepthTransformer expects x of shape [B, S_chunk, {P}] or [B, S_chunk * {P}], "
+                f"got {tuple(x.shape)}."
+            )
+
+        batch, tgt_len, _ = x.size()
+
+        if padding_mask is None:
+            if self.token_offset > 0:
+                padding_mask = (x != PAD_TOKEN_ID).any(dim=-1)
+            else:
+                padding_mask = (x >= 0).any(dim=-1)
+        elif padding_mask.dim() == 3:
+            if padding_mask.shape != x.shape:
+                raise ValueError(
+                    f"3D padding_mask shape {tuple(padding_mask.shape)} does not match x shape {tuple(x.shape)}."
+                )
+            padding_mask = padding_mask.any(dim=-1)
+        elif padding_mask.dim() == 2:
+            if padding_mask.size(1) != tgt_len:
+                if padding_mask.size(1) == tgt_len * P:
+                    padding_mask = padding_mask.reshape(batch, tgt_len, P).any(dim=-1)
+                else:
+                    raise ValueError(
+                        f"2D padding_mask length ({padding_mask.size(1)}) must match chunk length ({tgt_len}) "
+                        f"or flat token length ({tgt_len * P})."
+                    )
+        else:
+            raise ValueError(f"Unsupported padding_mask shape: {tuple(padding_mask.shape)}.")
+
+        x_emb = self._aggregate_chunk_embeddings(x).to(dtype=torch.bfloat16)
+        x_unpadded, indices, cu_seqlens, max_s, _ = unpad_input(x_emb, padding_mask)
+
+        with torch.autocast(device_type=x_unpadded.device.type, dtype=torch.bfloat16):
+            out = self.decoder(
+                tgt=x_unpadded,
+                tgt_is_causal=is_causal,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_s,
+                batch_size=batch,
+                indices=indices,
+                is_save_cache=is_save_cache,
+            )
+        out = pad_input(out, indices, batch, tgt_len)
+
+        with torch.autocast(device_type=out.device.type, enabled=False):
+            eff_step_embs = step_embs
+            if eff_step_embs is None and targets is not None:
+                tgt_3d = targets
+                if tgt_3d.dim() == 2:
+                    tgt_3d = tgt_3d.reshape(batch, tgt_len, P)
+                eff_step_embs = self._extract_shifted_chunk_embeddings(tgt_3d)
+            score = self.Wout(
+                out.to(self.Wout.weight.dtype),
+                step_embs=eff_step_embs,
+            ).float()
+        return score
+
+    @torch.no_grad()
+    def compute_rvq_layer_loss_stats(
+        self,
+        logits_flat: Tensor,
+        target_flat: Tensor,
+        batch_size: int = 1,
+        ignore_index: int = PAD_TOKEN_ID,
+    ) -> Optional[Tuple[Tensor, Tensor]]:
+        P = self.tokens_per_chunk
+        L = self.vq_layers
+        G = self.vq_groups
+        if target_flat.numel() == 0 or target_flat.numel() % P != 0:
+            return None
+        ce_3d = F.cross_entropy(
+            logits_flat.float(), target_flat, ignore_index=ignore_index, reduction="none"
+        ).view(-1, L, G)
+        tgt_3d = target_flat.view(-1, L, G)
+        is_rvq = (tgt_3d != ignore_index) & (tgt_3d >= self.token_offset)
+        acc_dtype = torch.float64 if logits_flat.device.type in ("cuda", "cpu") else torch.float32
+        safe_ce = torch.where(is_rvq, ce_3d.to(acc_dtype), torch.zeros_like(ce_3d, dtype=acc_dtype))
+        loss_sums = safe_ce.sum(dim=(0, 2))
+        tok_counts = is_rvq.to(torch.long).sum(dim=(0, 2))
+        return loss_sums, tok_counts
 
 
 class OctupleTransformer(_BaseMORTM5Transformer):
@@ -2689,6 +3350,9 @@ ABLATION_MODEL_CONFIGS = {
 
 SYMIC_MAIN_MODEL_CONFIGS = {
     "symic_g4l4_160m": "configs/models/mortm5/symic_main/symic_g4l4_160m.json",
+    "symic_g4l4_320m": "configs/models/mortm5/symic_main/symic_g4l4_320m.json",
+    "symic_g4l4_600m": "configs/models/mortm5/symic_main/symic_g4l4_600m.json",
+    "symic_chunk_600m": "configs/models/mortm5/symic_main/symic_chunk_600m.json",
     "octuple_160m": "configs/models/mortm5/symic_main/octuple_160m.json",
     "remi_160m": "configs/models/mortm5/symic_main/remi_160m.json",
 }
@@ -2696,6 +3360,7 @@ SYMIC_MAIN_MODEL_CONFIGS = {
 MODEL_MODE_REGISTRY: Dict[str, Callable[..., _BaseMORTM5Transformer]] = {
     "flat": AblationTransformer1,
     "grouped": AblationTransformer2,
+    "chunk": ChunkDepthTransformer,
     "octuple": OctupleTransformer,
     "remi": REMITransformer,
 }

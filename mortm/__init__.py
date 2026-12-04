@@ -29,6 +29,7 @@ from .models.modules.config import (
 )
 from .models.modules.layers import (
     DecodeCodebookHead,
+    DecodeChunkDepthHead,
     DecodeOctupleHead,
     QMORTMDecoderLayer,
 )
@@ -36,6 +37,7 @@ from .models.mortm5 import (
     MidiVision,
     AblationTransformer1,
     AblationTransformer2,
+    ChunkDepthTransformer,
     OctupleTransformer,
     REMITransformer,
     ABLATION_MODEL_CONFIGS,
@@ -127,10 +129,12 @@ __all__ = [
     "slot_code_to_token_id",
     "token_id_to_slot_code",
     "DecodeCodebookHead",
+    "DecodeChunkDepthHead",
     "DecodeOctupleHead",
     "MidiVision",
     "AblationTransformer1",
     "AblationTransformer2",
+    "ChunkDepthTransformer",
     "OctupleTransformer",
     "REMITransformer",
     "ABLATION_MODEL_CONFIGS",

@@ -513,13 +513,14 @@ class RemoteMORTM5HybridTrainer:
 
         from mortm.train.epoch import EpochObserver
         epoch_loss = EpochObserver(2500)
-        active_params = int(init_info.get("total_params", 0))
+        active_params = int(init_info.get("active_params") or init_info.get("total_params", 0))
         muon_params = int(init_info.get("muon_params", 0))
-        backbone_params = (
-            muon_params + (2 * int(self.m_args.d_layer) + 1) * int(self.m_args.d_model)
-            if muon_params > 0
-            else active_params
-        )
+        if init_info.get("backbone_params"):
+            backbone_params = int(init_info["backbone_params"])
+        elif muon_params > 0:
+            backbone_params = muon_params + (2 * int(self.m_args.d_layer) + 1) * int(self.m_args.d_model)
+        else:
+            backbone_params = active_params
 
         epoch = start_epoch
         outer_idx = start_outer
@@ -655,6 +656,7 @@ class RemoteMORTM5HybridTrainer:
                         val_res = self.client.validate(max_batches=self.val_max_batches)
                         last_val_loss = float(val_res.get("val_loss", 0.0))
                         val_ppl = float(val_res.get("val_ppl", 1.0))
+                        val_layer_losses = val_res.get("val_layer_losses") or {}
                         last_val_tokens = current_tokens
                         train_avg_loss = float(epoch_loss.get()) if len(epoch_loss.loss) > 0 else 0.0
                         unit_w = max(1, int(getattr(self.m_args, "step_unit_width", 1)))
@@ -674,26 +676,35 @@ class RemoteMORTM5HybridTrainer:
                             sync_drive=is_final_batch,
                         )
 
+                        layer_log_suffix = (
+                            " | " + " ".join(f"{k}={float(v):.4f}" for k, v in val_layer_losses.items())
+                            if val_layer_losses
+                            else ""
+                        )
                         print(
                             f"\n📊 [Validation @ Step {current_step} | {current_tokens/1e6:.2f}M tokens] "
-                            f"train_loss={train_avg_loss:.4f} | val_loss={last_val_loss:.4f} | val_ppl={val_ppl:.2f}",
+                            f"train_loss={train_avg_loss:.4f} | val_loss={last_val_loss:.4f} | val_ppl={val_ppl:.2f}{layer_log_suffix}",
                             flush=True,
                         )
                         if use_wandb:
-                            wandb.log(
-                                {
-                                    "axis/val_loss": last_val_loss,
-                                    "axis/tokens": current_tokens,
-                                    "axis/seq_steps": seq_steps,
-                                    "axis/flops": 6 * active_params * seq_steps,
-                                    "axis/backbone_flops": 6 * backbone_params * seq_steps,
-                                    "trainer/global_step": current_step,
-                                    "train/loss": train_avg_loss,
-                                    "val/loss": last_val_loss,
-                                    "val/perplexity": val_ppl,
-                                },
-                                step=current_step,
-                            )
+                            wb_payload = {
+                                "axis/val_loss": last_val_loss,
+                                "axis/tokens": current_tokens,
+                                "axis/seq_steps": seq_steps,
+                                "axis/flops": 6 * active_params * seq_steps,
+                                "axis/backbone_flops": 6 * backbone_params * seq_steps,
+                                "trainer/global_step": current_step,
+                                "train/loss": train_avg_loss,
+                                "val/loss": last_val_loss,
+                                "val/perplexity": val_ppl,
+                            }
+                            for l_k, l_v in val_layer_losses.items():
+                                wb_payload[f"val/loss_{l_k}"] = float(l_v)
+                            if "L0" in val_layer_losses:
+                                l0_val = float(val_layer_losses["L0"])
+                                if math.isfinite(l0_val) and 0.0 <= l0_val < 50.0:
+                                    wb_payload["val/ppl_L0"] = math.exp(l0_val)
+                            wandb.log(wb_payload, step=current_step)
 
                         if ckpt_info.get("download_bytes", 0) > 0:
                             try:

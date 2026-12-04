@@ -274,8 +274,11 @@ class Mortm5PromptEncoder:
             layer_offsets = torch.arange(L, device=target_device, dtype=torch.long).view(1, L, 1) * (G * K)
             rvq_3d = rvq_3d + layer_offsets
 
-        if getattr(model.args, "model_mode", "flat") == "grouped":
+        mode_str = str(getattr(model.args, "model_mode", "flat"))
+        if mode_str == "grouped":
             prompt_body = rvq_3d.reshape(1, n_chunks * L, G)
+        elif mode_str == "chunk":
+            prompt_body = rvq_3d.reshape(1, n_chunks, L * G)
         else:
             prompt_body = rvq_3d.reshape(1, n_chunks * L * G)
         return torch.cat([prefix, prompt_body], dim=1)
@@ -598,7 +601,7 @@ class Mortm5MidiGenerator:
         else:
             max_win_chunks = max(2, int(cfg.sliding_window_chunks))
             prefix = self._model.build_prefix_tokens(slot_codes=eff_slots, batch_size=1, device=self._device)
-            is_grouped = getattr(self._model.args, "model_mode", "flat") == "grouped"
+            mode_str = str(getattr(self._model.args, "model_mode", "flat"))
             if prompt_seq is not None and prompt_len > 0:
                 p_flat = prompt_seq.reshape(-1)
                 body_model_3d = p_flat[p_flat >= self._model.token_offset].reshape(prompt_len, L, G)
@@ -615,7 +618,12 @@ class Mortm5MidiGenerator:
                 win_total_chunks = ctx_chunks + step_new_chunks
                 if ctx_chunks > 0:
                     ctx_3d = body_model_3d[win_start_chunk : cur_chunk]
-                    ctx_body = ctx_3d.reshape(1, ctx_chunks * L, G) if is_grouped else ctx_3d.reshape(1, ctx_chunks * tokens_per_chunk)
+                    if mode_str == "grouped":
+                        ctx_body = ctx_3d.reshape(1, ctx_chunks * L, G)
+                    elif mode_str == "chunk":
+                        ctx_body = ctx_3d.reshape(1, ctx_chunks, tokens_per_chunk)
+                    else:
+                        ctx_body = ctx_3d.reshape(1, ctx_chunks * tokens_per_chunk)
                     win_prompt = torch.cat([prefix, ctx_body], dim=1)
                 else:
                     win_prompt = None

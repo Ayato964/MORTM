@@ -755,6 +755,7 @@ class MORTM5TrainSet(AbstractTrainSet):
         )
         self.all_tokens = torch.tensor(0, device=self.device, dtype=torch.long)
         self.optimizer_steps = 0
+        self.last_val_layer_losses: dict[str, float] = {}
 
     def attach_datasets(
         self,
@@ -825,7 +826,7 @@ class MORTM5TrainSet(AbstractTrainSet):
         else:
             target_flat = targets.reshape(-1).long()
 
-        if self.args.model_mode == "grouped":
+        if getattr(raw_model, "accepts_training_targets", False) or self.args.model_mode in ("grouped", "chunk"):
             logits: Tensor = model(
                 x=input_ids,
                 padding_mask=padding_mask,
@@ -865,6 +866,12 @@ class MORTM5TrainSet(AbstractTrainSet):
                 "axis/flops": 6 * self.active_params * seq_steps,
                 "trainer/global_step": step,
             }
+            for l_key, l_val in getattr(self, "last_val_layer_losses", {}).items():
+                log_data[f"val/loss_{l_key}"] = float(l_val)
+            if "L0" in getattr(self, "last_val_layer_losses", {}):
+                l0_v = float(self.last_val_layer_losses["L0"])
+                if math.isfinite(l0_v) and 0.0 <= l0_v < 50.0:
+                    log_data["val/ppl_L0"] = math.exp(l0_v)
             if wandb.run is not None:
                 wandb.log(log_data)
 
@@ -1284,6 +1291,20 @@ def get_verification_loss(model: nn.Module, val_loader: DataLoader, criterion: n
         acc_dtype = torch.float64 if device.type in ("cuda", "cpu") else torch.float32
         val_loss_sum = torch.zeros((), device=device, dtype=acc_dtype)
         val_valid_tokens = torch.zeros((), device=device, dtype=torch.long)
+        raw_val_model = model.module if hasattr(model, "module") else model
+        raw_val_model = getattr(raw_val_model, "_orig_mod", raw_val_model)
+        num_rvq_layers = (
+            0
+            if bool(getattr(raw_val_model, "is_symbolic", False))
+            else max(0, int(getattr(raw_val_model, "vq_layers", 0)))
+        )
+        has_layer_stats = num_rvq_layers > 0 and hasattr(raw_val_model, "compute_rvq_layer_loss_stats")
+        val_layer_loss_sums = (
+            torch.zeros(num_rvq_layers, device=device, dtype=acc_dtype) if has_layer_stats else None
+        )
+        val_layer_tok_counts = (
+            torch.zeros(num_rvq_layers, device=device, dtype=torch.long) if has_layer_stats else None
+        )
         effective_coll_fn = coll_fn or MORTM5Collate(
             mode=trainer.args.model_mode,
             vq_groups=trainer.args.step_unit_width,
@@ -1322,6 +1343,7 @@ def get_verification_loss(model: nn.Module, val_loader: DataLoader, criterion: n
                             pin_memory=(device.type == "cuda"),
                         )
                         for sub_pack in step_pack.sub_batches:
+                            cur_bs = int(sub_pack[0].size(0)) if isinstance(sub_pack, (tuple, list)) else int(sub_pack.size(0))
                             with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
                                 logits_flat, target_flat = trainer.epoch_fc(model, sub_pack, progress)
                             valid_cnt = (target_flat != PAD_TOKEN_ID).sum()
@@ -1332,6 +1354,13 @@ def get_verification_loss(model: nn.Module, val_loader: DataLoader, criterion: n
                                     ignore_index=PAD_TOKEN_ID,
                                     reduction="sum",
                                 )
+                                if val_layer_loss_sums is not None and val_layer_tok_counts is not None:
+                                    l_stats = raw_val_model.compute_rvq_layer_loss_stats(
+                                        logits_flat, target_flat, batch_size=cur_bs, ignore_index=PAD_TOKEN_ID
+                                    )
+                                    if l_stats is not None:
+                                        val_layer_loss_sums += l_stats[0].to(dtype=acc_dtype)
+                                        val_layer_tok_counts += l_stats[1].to(dtype=torch.long)
                             val_loss_sum += sum_loss.to(dtype=acc_dtype)
                             val_valid_tokens += valid_cnt
                             del sub_pack, logits_flat, target_flat, sum_loss
@@ -1348,6 +1377,7 @@ def get_verification_loss(model: nn.Module, val_loader: DataLoader, criterion: n
                         inner_sampler.set_epoch(0)
 
                     for pack2 in inner_loader:
+                        cur_bs = int(pack2[0].size(0)) if isinstance(pack2, (tuple, list)) else int(pack2.size(0))
                         with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
                             logits_flat, target_flat = trainer.epoch_fc(model, pack2, progress)
                         valid_cnt = (target_flat != PAD_TOKEN_ID).sum()
@@ -1358,6 +1388,13 @@ def get_verification_loss(model: nn.Module, val_loader: DataLoader, criterion: n
                                 ignore_index=PAD_TOKEN_ID,
                                 reduction="sum",
                             )
+                            if val_layer_loss_sums is not None and val_layer_tok_counts is not None:
+                                l_stats = raw_val_model.compute_rvq_layer_loss_stats(
+                                    logits_flat, target_flat, batch_size=cur_bs, ignore_index=PAD_TOKEN_ID
+                                )
+                                if l_stats is not None:
+                                    val_layer_loss_sums += l_stats[0].to(dtype=acc_dtype)
+                                    val_layer_tok_counts += l_stats[1].to(dtype=torch.long)
                         val_loss_sum += sum_loss.to(dtype=acc_dtype)
                         val_valid_tokens += valid_cnt
                         del pack2, logits_flat, target_flat, sum_loss
@@ -1369,6 +1406,26 @@ def get_verification_loss(model: nn.Module, val_loader: DataLoader, criterion: n
         if _is_dist_ready():
             dist.all_reduce(val_loss_sum, op=dist.ReduceOp.SUM)
             dist.all_reduce(val_valid_tokens, op=dist.ReduceOp.SUM)
+            if val_layer_loss_sums is not None and val_layer_tok_counts is not None:
+                dist.all_reduce(val_layer_loss_sums, op=dist.ReduceOp.SUM)
+                dist.all_reduce(val_layer_tok_counts, op=dist.ReduceOp.SUM)
+
+        layer_dict: dict[str, float] = {}
+        if val_layer_loss_sums is not None and val_layer_tok_counts is not None:
+            sums_cpu = val_layer_loss_sums.detach().cpu().tolist()
+            cnts_cpu = val_layer_tok_counts.detach().cpu().tolist()
+            for l_i, (s_v, c_v) in enumerate(zip(sums_cpu, cnts_cpu)):
+                if int(c_v) > 0:
+                    layer_dict[f"L{l_i}"] = float(s_v) / float(c_v)
+        trainer.last_val_layer_losses = layer_dict
+        if trainer.local_rank == 0 and layer_dict:
+            parts_str = ", ".join(f"{k}={v:.4f}" for k, v in layer_dict.items())
+            l0_ppl_str = (
+                f" (L0_ppl={math.exp(layer_dict['L0']):.3f})"
+                if "L0" in layer_dict and math.isfinite(layer_dict["L0"]) and 0.0 <= layer_dict["L0"] < 50.0
+                else ""
+            )
+            print(f"[MORTM5 Val RVQ Layer Loss] {parts_str}{l0_ppl_str}", flush=True)
 
         model.train()
         total_toks = int(val_valid_tokens.item())
@@ -1482,6 +1539,18 @@ def _save_checkpoint(
     os.replace(tmp_path, checkpoint_path)
 
 
+def _upgrade_pth_to_checkpoint_path(path: str) -> str:
+    if not path.endswith(".pth"):
+        return path
+    candidates = [path[:-4] + ".checkpoint.pt"]
+    if path.endswith("_latest.pth"):
+        candidates.append(path[: -len("_latest.pth")] + ".checkpoint.pt")
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    return path
+
+
 def _load_checkpoint(
     checkpoint_path: str,
     trainer: AbstractTrainSet,
@@ -1491,8 +1560,7 @@ def _load_checkpoint(
     チェックポイントファイルから全状態を復元する。
     モデル重み、Optimizer、Scheduler（ウォームアップ数含む）、トークン数、ステップ数、乱数状態を復元。
     """
-    if checkpoint_path.endswith(".pth") and os.path.isfile(checkpoint_path[:-4] + ".checkpoint.pt"):
-        checkpoint_path = checkpoint_path[:-4] + ".checkpoint.pt"
+    checkpoint_path = _upgrade_pth_to_checkpoint_path(checkpoint_path)
 
     ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
     if not isinstance(ckpt, dict) or "model_state_dict" not in ckpt:
@@ -1647,9 +1715,7 @@ def self_turing(model_name, train_args: TrainArgs, save_directory, trainer: Abst
     )
     load_ckpt_path = checkpoint_path
     if explicit_external_ckpt and not os.path.exists(checkpoint_path):
-        load_ckpt_path = resume_checkpoint_path
-        if load_ckpt_path.endswith(".pth") and os.path.isfile(load_ckpt_path[:-4] + ".checkpoint.pt"):
-            load_ckpt_path = load_ckpt_path[:-4] + ".checkpoint.pt"
+        load_ckpt_path = _upgrade_pth_to_checkpoint_path(resume_checkpoint_path)
 
     # チェックポイント存在確認とDDPプロセス間共有
     has_checkpoint = False
@@ -2181,8 +2247,8 @@ def self_turing(model_name, train_args: TrainArgs, save_directory, trainer: Abst
                         version=version,
                         inner_step_idx=next_resume_inner_idx,
                     )
-                    _print_moe_stats(model, optimizer_step, local_rank=local_rank)
-                    trainer.optional_logging(verification_loss, optimizer_step)
+                _print_moe_stats(model, optimizer_step, local_rank=local_rank)
+                trainer.optional_logging(verification_loss, optimizer_step)
                 break
 
             if not epoch1_end and not validated_at_current_step:
@@ -2225,8 +2291,8 @@ def self_turing(model_name, train_args: TrainArgs, save_directory, trainer: Abst
                     inner_step_idx=0,
                 )
 
-                _print_moe_stats(model, optimizer_step, local_rank=local_rank)
-                trainer.optional_logging(verification_loss, optimizer_step)
+            _print_moe_stats(model, optimizer_step, local_rank=local_rank)
+            trainer.optional_logging(verification_loss, optimizer_step)
 
             if 0 < max_steps_limit <= optimizer_step:
                 break
@@ -2529,9 +2595,7 @@ def train_mortm5(
     default_ckpt_path = f"{save_directory}/{model_name}.checkpoint.pt"
     resolved_resume_ckpt: Optional[str] = None
     if resume_checkpoint_path is not None:
-        resolved_resume_ckpt = resume_checkpoint_path
-        if resolved_resume_ckpt.endswith(".pth") and os.path.isfile(resolved_resume_ckpt[:-4] + ".checkpoint.pt"):
-            resolved_resume_ckpt = resolved_resume_ckpt[:-4] + ".checkpoint.pt"
+        resolved_resume_ckpt = _upgrade_pth_to_checkpoint_path(resume_checkpoint_path)
         if (
             os.path.abspath(resolved_resume_ckpt) != os.path.abspath(default_ckpt_path)
             and not os.path.exists(default_ckpt_path)

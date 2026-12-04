@@ -28,12 +28,13 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from mortm.models.modules.attention import apply_rotary_pos_emb
-from mortm.models.modules.config import MORTM5Args, NUM_SLOT_TOKENS, RVQ_TOKEN_OFFSET
-from mortm.models.modules.layers import DecodeCodebookHead
+from mortm.models.modules.attention import apply_rotary_pos_emb, pad_input, unpad_input
+from mortm.models.modules.config import MORTM5Args, NUM_SLOT_TOKENS, PAD_TOKEN_ID, RVQ_TOKEN_OFFSET
+from mortm.models.modules.layers import DecodeChunkDepthHead, DecodeCodebookHead
 from mortm.models.mortm5 import (
     AblationTransformer1,
     AblationTransformer2,
+    ChunkDepthTransformer,
     MidiVision,
     _BaseMORTM5Transformer,
     build_mortm5_ablation_model,
@@ -615,6 +616,131 @@ class GroupedRolloutStrategy(RolloutStrategy):
         chunk_tf_tokens[:, step_u, :] = self._grp_model.local_to_global_ids(local_sampled, layer_idx=step_u)
 
 
+class ChunkRolloutStrategy(RolloutStrategy):
+    """Strategy for Chunk-Depth autoregressive models (`ChunkDepthTransformer`: 1 chunk = 1 main step + L*G depth steps)."""
+
+    def __init__(self, model: ChunkDepthTransformer) -> None:
+        super().__init__(model)
+        self._chunk_model = model
+
+    @property
+    def steps_per_chunk(self) -> int:
+        return 1
+
+    def build_window_input(
+        self,
+        raw_rvq_window: Tensor,
+        slot_codes: Sequence[int],
+        vq_token_offset: int,
+    ) -> Tensor:
+        device = raw_rvq_window.device
+        C = raw_rvq_window.size(0)
+        L, G, K = self._vq_layers, self._vq_groups, self._codebook_size
+        rvq_3d = raw_rvq_window.view(C, L, G).to(dtype=torch.long) + (self._chunk_model.token_offset - vq_token_offset)
+        if self._chunk_model.separate_rvq_layers:
+            layer_offsets = torch.arange(L, device=device, dtype=torch.long).view(1, L, 1) * (G * K)
+            rvq_3d = rvq_3d + layer_offsets
+        prefix = self._chunk_model.build_prefix_tokens(slot_codes=slot_codes, batch_size=1, device=device)
+        return torch.cat([prefix, rvq_3d.reshape(1, C, L * G)], dim=1)
+
+    def _extract_prefill_predictions(self, logits_all: Tensor, num_chunks: int) -> Tuple[Tensor, Tensor]:
+        raise NotImplementedError("ChunkRolloutStrategy overrides predict_window directly.")
+
+    def _embed_step_tokens(self, chunk_tf_tokens: Tensor, step_u: int) -> Tensor:
+        raise NotImplementedError("ChunkRolloutStrategy overrides predict_window directly.")
+
+    def _project_and_update_step(self, hidden_out: Tensor, chunk_tf_tokens: Tensor, step_u: int) -> None:
+        raise NotImplementedError("ChunkRolloutStrategy overrides predict_window directly.")
+
+    @torch.inference_mode()
+    def predict_window(
+        self,
+        raw_rvq_window: Tensor,
+        slot_codes: Sequence[int],
+        vq_token_offset: int = RVQ_TOKEN_OFFSET,
+        eval_rel_start: int = 0,
+    ) -> Tuple[Tensor, Tensor]:
+        device = raw_rvq_window.device
+        C = int(raw_rvq_window.size(0))
+        C_eval = C - int(eval_rel_start)
+        L, G, K = self._vq_layers, self._vq_groups, self._codebook_size
+        U_tok = L * G
+        if C_eval <= 0:
+            empty = torch.empty((0, L, G), dtype=torch.long, device=device)
+            return empty, empty
+
+        gt_seq = self.build_window_input(raw_rvq_window, slot_codes, vq_token_offset=vq_token_offset)
+        P_pref = self._prefix_units
+        gt_in = gt_seq[:, :-1, :]
+
+        self._chunk_model.eval()
+        self._chunk_model.reset_kv_cache()
+        try:
+            if self._chunk_model.token_offset > 0:
+                padding_mask = (gt_in != PAD_TOKEN_ID).any(dim=-1)
+            else:
+                padding_mask = (gt_in >= 0).any(dim=-1)
+            x_emb = self._chunk_model._aggregate_chunk_embeddings(gt_in).to(dtype=torch.bfloat16)
+            x_unpadded, indices, cu_seqlens, max_s, _ = unpad_input(x_emb, padding_mask)
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
+                dec_out = self._chunk_model.decoder(
+                    tgt=x_unpadded,
+                    tgt_is_causal=True,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=max_s,
+                    batch_size=1,
+                    indices=indices,
+                    is_save_cache=False,
+                )
+            dec_out = pad_input(dec_out, indices, 1, gt_in.size(1))
+            h_eval = dec_out[0, P_pref - 1 + int(eval_rel_start) : P_pref - 1 + C, :]  # [C_eval, d_model]
+
+            wout: DecodeChunkDepthHead = self._chunk_model.Wout
+            low = self._chunk_model.token_offset
+            high = low + K
+
+            # 1. Step-level TF (teacher-forced intra-chunk Depth positions 0..P-2)
+            gt_eval_chunks = gt_seq[0, P_pref + int(eval_rel_start) : P_pref + C, :]  # [C_eval, U_tok]
+            gt_step_embs = self._chunk_model._extract_shifted_chunk_embeddings(gt_eval_chunks)
+            with torch.autocast(device_type=device.type, enabled=False):
+                step_logits = wout(
+                    h_eval.to(wout.weight.dtype),
+                    step_embs=gt_step_embs,
+                ).float()
+            step_local = low + torch.argmax(step_logits[:, :, low:high], dim=-1)
+            step_global = self._chunk_model.local_to_global_ids(step_local)
+
+            # 2. Chunk-level TF (zero target-chunk leak; 16-step intra-chunk Depth autoregressive rollout)
+            cur_step_embs = torch.zeros(
+                (C_eval, max(0, U_tok - 1), self._chunk_model.sub_dim),
+                device=device,
+                dtype=self._chunk_model.embedding.weight.dtype,
+            )
+            slot_offs = self._chunk_model.slot_offsets.to(device=device, dtype=torch.long)
+            sampled_locals: List[Tensor] = []
+            for p_i in range(U_tok):
+                with torch.autocast(device_type=device.type, enabled=False):
+                    logits_p = wout(
+                        h_eval.to(wout.weight.dtype),
+                        step_embs=cur_step_embs,
+                        target_pos=p_i,
+                    ).float()
+                tok_p = low + torch.argmax(logits_p[:, low:high], dim=-1)
+                sampled_locals.append(tok_p)
+                if p_i < U_tok - 1:
+                    local_k_p = (tok_p - low) % K
+                    global_id_p = low + slot_offs[p_i] + local_k_p
+                    cur_step_embs[:, p_i, :] = self._chunk_model.embedding(global_id_p)
+            chunk_local = torch.stack(sampled_locals, dim=-1)
+            chunk_global = self._chunk_model.local_to_global_ids(chunk_local)
+        finally:
+            self._chunk_model.reset_kv_cache()
+
+        step_rvq_flat = self._chunk_model.extract_rvq_tokens(step_global.reshape(-1), target_token_offset=RVQ_TOKEN_OFFSET)
+        chunk_rvq_flat = self._chunk_model.extract_rvq_tokens(chunk_global.reshape(-1), target_token_offset=RVQ_TOKEN_OFFSET)
+        return step_rvq_flat.view(C_eval, L, G), chunk_rvq_flat.view(C_eval, L, G)
+
+
 class RolloutStrategyFactory:
     """Factory creating the matching `RolloutStrategy` for any MORTM5 downstream Transformer."""
 
@@ -624,6 +750,8 @@ class RolloutStrategyFactory:
             return FlatRolloutStrategy(model)
         if isinstance(model, AblationTransformer2):
             return GroupedRolloutStrategy(model)
+        if isinstance(model, ChunkDepthTransformer):
+            return ChunkRolloutStrategy(model)
         raise TypeError(f"Unsupported MORTM5 Transformer type: {type(model).__name__}")
 
 
@@ -897,7 +1025,12 @@ def build_available_ablation_specs(ablation_ids: Sequence[str]) -> List[Ablation
             continue
         tok_key = m_args.tokenizer_key or ("m4_g4l4" if m_args.vq_groups == 4 else "m3_g8l2")
         tok_label = "M4 (G4L4)" if tok_key == "m4_g4l4" else "M3 (G8L2)"
-        mode_label = "Grouped" if m_args.model_mode == "grouped" else "Flat"
+        if m_args.model_mode == "grouped":
+            mode_label = "Grouped"
+        elif m_args.model_mode == "chunk":
+            mode_label = "Chunk"
+        else:
+            mode_label = "Flat"
         vocab_label = "Separated" if m_args.separate_rvq_layers else "Shared"
         specs.append(
             AblationTargetSpec(

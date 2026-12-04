@@ -6,6 +6,13 @@ import torch.nn as nn
 from torch.optim import Optimizer
 
 
+def _is_nodecay_param(name: str, p: Tensor) -> bool:
+    if p.ndim < 2:
+        return True
+    lowered = name.lower()
+    return lowered.endswith(("bias", "codebook_bias", "depth_step_emb"))
+
+
 def _is_embedding_or_head_param(name: str) -> bool:
     lowered = name.lower()
     if "depth_decoder" in lowered:
@@ -117,7 +124,9 @@ def build_muon_optimizer(
             continue
         seen_ids.add(id(p))
 
-        if p.ndim == 2 and not _is_embedding_or_head_param(name):
+        if _is_nodecay_param(name, p):
+            adamw_nodecay_params.append(p)
+        elif p.ndim == 2 and not _is_embedding_or_head_param(name):
             muon_params.append(p)
         elif p.ndim >= 2:
             adamw_decay_params.append(p)

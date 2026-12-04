@@ -599,6 +599,240 @@ class DecodeCodebookHead(nn.Module):
         return out
 
 
+class DecodeChunkDepthHead(nn.Module):
+    """
+    1チャンク分の隠れ状態 `h_c` (`[..., d_model]`) から、チャンク内の全 `P = L * G` トークン
+    (`L0` の `g=0..G-1` -> ... -> `L_{L-1}` の `g=0..G-1`、標準 16 トークン) を
+    軽量 `QMORTMDecoderLayer` (`depth_decoder`) により順次自己回帰予測する出力ヘッド。
+
+    - 位置 `p = 0` (`L0, g=0`) には `h_c + step_emb[0]` を入力し、未来リークゼロで先頭トークンを予測する。
+    - 位置 `p = 1..P-1` には `h_c + proj_{p-1}(sub_emb(token_{p-1})) + step_emb[p]` を入力し、
+      長さ `P` の因果 Self-Attention によって確定済みトークン `0..p-1` を参照しつつ位置 `p` を予測する。
+    - `QMORTMDecoderLayer` の `q_up` がゼロ初期化されているため、学習初期 Step 0 では `depth_delta == 0` となり
+      安定して勾配伝播が開始される。
+    """
+
+    def __init__(self, args: MORTM5Args):
+        super().__init__()
+        self.d_model = int(args.d_model)
+        self.num_layer = int(getattr(args, "vq_layers", getattr(args, "encoder_layer", 4)))
+        self.num_group = int(getattr(args, "vq_groups", 4))
+        self.tokens_per_chunk = self.num_layer * self.num_group
+        if self.d_model % self.tokens_per_chunk != 0:
+            raise ValueError(
+                f"d_model ({self.d_model}) must be divisible by tokens_per_chunk "
+                f"({self.num_layer} * {self.num_group} = {self.tokens_per_chunk}) in chunk mode."
+            )
+        self.sub_dim = self.d_model // self.tokens_per_chunk
+        self.codebook_size = int(getattr(args, "codebook_size", 2048))
+        self.separate_rvq_layers = bool(getattr(args, "separate_rvq_layers", False))
+        self.num_head_buckets = self.tokens_per_chunk if self.separate_rvq_layers else self.num_group
+        self.use_instrument_tokens = bool(getattr(args, "use_instrument_tokens", False))
+
+        default_offset = INST_RVQ_TOKEN_OFFSET if self.use_instrument_tokens else RVQ_TOKEN_OFFSET
+        self.token_offset = int(getattr(args, "token_offset", default_offset))
+        self.group_vocab_size = self.token_offset + self.codebook_size
+
+        q_args = deepcopy(args)
+        q_args.layer_arc = "q"
+        q_args.d_layer = int(getattr(args, "depth_layers", 4))
+        self.depth_decoder = MORTMDecoder(q_args)
+
+        if self.tokens_per_chunk > 1:
+            self.depth_in_weight = nn.Parameter(
+                torch.empty(self.tokens_per_chunk - 1, self.d_model, self.sub_dim)
+            )
+            for p_i in range(self.tokens_per_chunk - 1):
+                nn.init.kaiming_uniform_(self.depth_in_weight[p_i], a=math.sqrt(5))
+        else:
+            self.register_parameter("depth_in_weight", None)
+
+        self.depth_step_emb = nn.Parameter(torch.zeros(self.tokens_per_chunk, self.d_model))
+
+        self.special_decode = (
+            nn.Linear(self.d_model, self.token_offset) if self.token_offset > 0 else None
+        )
+        self.codebook_weight = nn.Parameter(
+            torch.empty(self.num_head_buckets, self.codebook_size, self.d_model)
+        )
+        self.codebook_bias = nn.Parameter(
+            torch.empty(self.num_head_buckets, self.codebook_size)
+        )
+        bound = 1.0 / math.sqrt(self.d_model)
+        for b_i in range(self.num_head_buckets):
+            nn.init.kaiming_uniform_(self.codebook_weight[b_i], a=math.sqrt(5))
+            nn.init.uniform_(self.codebook_bias[b_i], -bound, bound)
+        slot_head_idx = (
+            torch.arange(self.tokens_per_chunk, dtype=torch.long)
+            if self.separate_rvq_layers
+            else (torch.arange(self.tokens_per_chunk, dtype=torch.long) % self.num_group)
+        )
+        self.register_buffer("_slot_head_indices", slot_head_idx, persistent=False)
+
+    @property
+    def weight(self) -> Tensor:
+        return self.codebook_weight
+
+    def forward(
+        self,
+        x: Tensor,
+        step_embs: Optional[Tensor] = None,
+        target_pos: Optional[int] = None,
+    ) -> Tensor:
+        squeeze_seq = (x.dim() == 2)
+        if squeeze_seq:
+            x = x.unsqueeze(1)
+        if x.dim() != 3:
+            raise ValueError(
+                f"DecodeChunkDepthHead expects 2D [B, D] or 3D [B, S, D] tensor, got {tuple(x.shape)}."
+            )
+
+        P = self.tokens_per_chunk
+        if target_pos is not None and not (0 <= int(target_pos) < P):
+            raise ValueError(f"target_pos must be in [0, {P - 1}], got {target_pos}.")
+
+        batch_size, seq_len, _ = x.shape
+
+        # Fast path for single intra-chunk position autoregressive decoding (`target_pos = p_idx`)
+        if target_pos is not None:
+            p_idx = int(target_pos)
+            p_len = p_idx + 1
+            step_bias = self.depth_step_emb[:p_len].view(1, 1, p_len, self.d_model).to(dtype=x.dtype)
+            if p_idx == 0:
+                depth_seq_p = x.unsqueeze(2) + step_bias
+            else:
+                if step_embs is None or self.depth_in_weight is None:
+                    proj_sub = x.new_zeros((batch_size, seq_len, p_idx, self.d_model))
+                else:
+                    if squeeze_seq and step_embs.dim() == 3:
+                        step_embs = step_embs.unsqueeze(1)
+                    if (
+                        step_embs.dim() != 4
+                        or step_embs.size(0) != batch_size
+                        or step_embs.size(1) != seq_len
+                        or step_embs.size(2) < p_idx
+                        or step_embs.size(3) != self.sub_dim
+                    ):
+                        raise ValueError(
+                            f"step_embs for target_pos={p_idx} must have shape "
+                            f"[B={batch_size}, S={seq_len}, >={p_idx}, sub_dim={self.sub_dim}], "
+                            f"got {tuple(step_embs.shape)}."
+                        )
+                    raw_sub = step_embs[:, :, :p_idx, :].to(dtype=self.depth_in_weight.dtype)
+                    proj_sub = torch.einsum(
+                        "bspc,pdc->bspd", raw_sub, self.depth_in_weight[:p_idx]
+                    ).to(dtype=x.dtype)
+                depth_seq_p = torch.cat([x.unsqueeze(2), x.unsqueeze(2) + proj_sub], dim=2) + step_bias
+
+            num_depth_seqs = batch_size * seq_len
+            depth_flat = depth_seq_p.reshape(num_depth_seqs * p_len, self.d_model).to(dtype=torch.bfloat16)
+            cu_seqlens = torch.arange(
+                0,
+                (num_depth_seqs + 1) * p_len,
+                step=p_len,
+                device=x.device,
+                dtype=torch.int32,
+            )
+            with torch.autocast(device_type=x.device.type, dtype=torch.bfloat16):
+                depth_out = self.depth_decoder(
+                    tgt=depth_flat,
+                    tgt_is_causal=True,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=p_len,
+                    batch_size=num_depth_seqs,
+                    is_save_cache=False,
+                )
+            depth_view = depth_out.view(batch_size, seq_len, p_len, self.d_model)
+            delta_p = depth_view[:, :, p_idx, :] - depth_seq_p[:, :, p_idx, :].to(dtype=depth_out.dtype)
+            x_depth_p = x.to(dtype=self.weight.dtype) + delta_p.to(dtype=self.weight.dtype)
+
+            head_idx = p_idx if self.separate_rvq_layers else (p_idx % self.num_group)
+            cb_p = F.linear(x_depth_p, self.codebook_weight[head_idx], self.codebook_bias[head_idx])
+            if self.special_decode is not None:
+                out_p = torch.cat([self.special_decode(x_depth_p), cb_p], dim=-1)
+            else:
+                out_p = cb_p
+            return out_p.squeeze(1) if squeeze_seq else out_p
+
+        # Parallel teacher-forced path across all P = L * G intra-chunk positions
+        if P == 1 or step_embs is None or self.depth_in_weight is None:
+            proj_shifted = x.new_zeros((batch_size, seq_len, max(0, P - 1), self.d_model))
+        else:
+            if squeeze_seq and step_embs.dim() == 3:
+                step_embs = step_embs.unsqueeze(1)
+            if (
+                step_embs.dim() != 4
+                or step_embs.size(0) != batch_size
+                or step_embs.size(1) != seq_len
+                or step_embs.size(3) != self.sub_dim
+            ):
+                raise ValueError(
+                    f"step_embs must have shape [B={batch_size}, S={seq_len}, P-1={P - 1}, sub_dim={self.sub_dim}], "
+                    f"got {tuple(step_embs.shape)}."
+                )
+            if step_embs.size(2) == P:
+                raw_shifted = step_embs[:, :, :-1, :].to(dtype=self.depth_in_weight.dtype)
+            elif step_embs.size(2) == P - 1:
+                raw_shifted = step_embs.to(dtype=self.depth_in_weight.dtype)
+            else:
+                raise ValueError(
+                    f"step_embs position dim must be {P - 1} (or {P}), got {step_embs.size(2)}."
+                )
+            proj_shifted = torch.einsum(
+                "bspc,pdc->bspd", raw_shifted, self.depth_in_weight
+            ).to(dtype=x.dtype)
+
+        x_base = x.unsqueeze(2).expand(batch_size, seq_len, P, self.d_model)
+        step_bias_all = self.depth_step_emb.view(1, 1, P, self.d_model).to(dtype=x.dtype)
+        if P > 1:
+            depth_seq = torch.cat([x.unsqueeze(2), x.unsqueeze(2) + proj_shifted], dim=2) + step_bias_all
+        else:
+            depth_seq = x.unsqueeze(2) + step_bias_all
+
+        num_depth_seqs = batch_size * seq_len
+        depth_flat = depth_seq.reshape(num_depth_seqs * P, self.d_model).to(dtype=torch.bfloat16)
+        cu_seqlens = torch.arange(
+            0,
+            (num_depth_seqs + 1) * P,
+            step=P,
+            device=x.device,
+            dtype=torch.int32,
+        )
+        with torch.autocast(device_type=x.device.type, dtype=torch.bfloat16):
+            depth_out = self.depth_decoder(
+                tgt=depth_flat,
+                tgt_is_causal=True,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=P,
+                batch_size=num_depth_seqs,
+                is_save_cache=False,
+            )
+        depth_delta = depth_out.view(batch_size, seq_len, P, self.d_model) - depth_seq.to(dtype=depth_out.dtype)
+        x_depth = x_base.to(dtype=self.weight.dtype) + depth_delta.to(dtype=self.weight.dtype)
+
+        w_eff = (
+            self.codebook_weight
+            if self.separate_rvq_layers
+            else self.codebook_weight[self._slot_head_indices]
+        )
+        b_eff = (
+            self.codebook_bias
+            if self.separate_rvq_layers
+            else self.codebook_bias[self._slot_head_indices]
+        )
+        codebook_logits = (
+            torch.einsum("bspd,pkd->bspk", x_depth, w_eff)
+            + b_eff.view(1, 1, P, self.codebook_size)
+        )
+        if self.special_decode is not None:
+            special_logits = self.special_decode(x_depth)
+            out = torch.cat([special_logits, codebook_logits], dim=-1)
+        else:
+            out = codebook_logits
+
+        return out.squeeze(1) if squeeze_seq else out
+
+
 class DecodeOctupleHead(nn.Module):
     """
     Octuple-MMT 用の 6属性独立射影 + 共有特殊トークン射影ヘッド。
@@ -657,7 +891,7 @@ class DecodeOctupleHead(nn.Module):
         if squeeze_seq:
             return out.squeeze(1)
         return out
-        
+
 
 class DummyDecoder(nn.Module):
     def __init__(self):

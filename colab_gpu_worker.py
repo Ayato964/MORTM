@@ -275,6 +275,8 @@ def _resolve_resume_checkpoint_path(
     cand_paths: List[str] = []
     if raw_path.endswith(".pth") and not allow_weights_only:
         cand_paths.append(raw_path[:-4] + ".checkpoint.pt")
+        if raw_path.endswith("_latest.pth"):
+            cand_paths.append(raw_path[: -len("_latest.pth")] + ".checkpoint.pt")
     cand_paths.append(raw_path)
 
     for p in cand_paths:
@@ -1073,6 +1075,13 @@ async def mortm5_init(request: Request):
     )
     STATE["total_steps"] = total_steps
 
+    raw_init_m = trainer.model.module if hasattr(trainer.model, "module") else trainer.model
+    _, active_params_val = raw_init_m.get_param()
+    backbone_params_val = (
+        int(raw_init_m.get_non_embedding_param_count())
+        if hasattr(raw_init_m, "get_non_embedding_param_count")
+        else 0
+    )
     total_params = sum(p.numel() for p in trainer.model.parameters() if p.requires_grad)
     muon_params = (
         sum(p.numel() for g in trainer.optimizer.muon.param_groups for p in g["params"])
@@ -1100,6 +1109,8 @@ async def mortm5_init(request: Request):
         "vocab_size": m_args.vocab_size,
         "position_length": m_args.position_length,
         "total_params": total_params,
+        "active_params": int(active_params_val),
+        "backbone_params": int(backbone_params_val),
         "muon_params": muon_params,
         "adamw_params": adamw_params,
         "total_steps": total_steps,
@@ -1567,14 +1578,20 @@ async def mortm5_validate(request: Request):
 
         was_training = model.training
         model.eval()
+        raw_val_m = getattr(model.module if hasattr(model, "module") else model, "_orig_mod", model.module if hasattr(model, "module") else model)
+        num_rvq_l = 0 if bool(getattr(raw_val_m, "is_symbolic", False)) else max(0, int(getattr(raw_val_m, "vq_layers", 0)))
+        has_l_stats = num_rvq_l > 0 and hasattr(raw_val_m, "compute_rvq_layer_loss_stats")
         acc_dtype = torch.float64 if DEVICE.type in ("cuda", "cpu") else torch.float32
         total_loss_sum_gpu = torch.zeros((), device=DEVICE, dtype=acc_dtype)
         val_tokens_gpu = torch.zeros((), device=DEVICE, dtype=torch.long)
+        layer_loss_sums_gpu = torch.zeros(num_rvq_l, device=DEVICE, dtype=acc_dtype) if has_l_stats else None
+        layer_tok_cnts_gpu = torch.zeros(num_rvq_l, device=DEVICE, dtype=torch.long) if has_l_stats else None
         n_subbatches = 0
 
         with torch.no_grad():
             for step_pack in step_iter:
                 for sub_pack in step_pack.sub_batches:
+                    cur_bs = int(sub_pack[0].size(0)) if isinstance(sub_pack, (tuple, list)) else int(sub_pack.size(0))
                     with torch.autocast(device_type=DEVICE.type, dtype=amp_dtype):
                         if exec_adapter is not None:
                             logits_flat, target_flat = exec_adapter.forward_epoch_fc(trainer, sub_pack)
@@ -1588,6 +1605,13 @@ async def mortm5_validate(request: Request):
                             ignore_index=PAD_TOKEN_ID,
                             reduction="sum",
                         )
+                        if layer_loss_sums_gpu is not None and layer_tok_cnts_gpu is not None:
+                            l_st = raw_val_m.compute_rvq_layer_loss_stats(
+                                logits_flat, target_flat, batch_size=cur_bs, ignore_index=PAD_TOKEN_ID
+                            )
+                            if l_st is not None:
+                                layer_loss_sums_gpu += l_st[0].to(dtype=acc_dtype)
+                                layer_tok_cnts_gpu += l_st[1].to(dtype=torch.long)
                     total_loss_sum_gpu += sum_loss.to(dtype=acc_dtype)
                     val_tokens_gpu += valid_cnt
                     n_subbatches += 1
@@ -1598,11 +1622,18 @@ async def mortm5_validate(request: Request):
         val_tokens = int(val_tokens_gpu.item())
         val_loss = float(total_loss_sum_gpu.item()) / max(1, val_tokens)
         val_ppl = math.exp(min(20.0, val_loss))
+        val_layer_losses: Dict[str, float] = {}
+        if layer_loss_sums_gpu is not None and layer_tok_cnts_gpu is not None:
+            for l_i, (s_v, c_v) in enumerate(zip(layer_loss_sums_gpu.cpu().tolist(), layer_tok_cnts_gpu.cpu().tolist())):
+                if int(c_v) > 0:
+                    val_layer_losses[f"L{l_i}"] = float(s_v) / float(c_v)
+        trainer.last_val_layer_losses = val_layer_losses
         STATE["verification_loss"] = val_loss
         trainer.last_val_calc_tokens = int(trainer.get_synced_tokens())
         return {
             "val_loss": val_loss,
             "val_ppl": val_ppl,
+            "val_layer_losses": val_layer_losses,
             "val_tokens": val_tokens,
             "val_batches": n_subbatches,
             "step": int(STATE["step"]),
@@ -1636,15 +1667,21 @@ async def mortm5_validate(request: Request):
 
     was_training = model.training
     model.eval()
+    raw_val_m = getattr(model.module if hasattr(model, "module") else model, "_orig_mod", model.module if hasattr(model, "module") else model)
+    num_rvq_l = 0 if bool(getattr(raw_val_m, "is_symbolic", False)) else max(0, int(getattr(raw_val_m, "vq_layers", 0)))
+    has_l_stats = num_rvq_l > 0 and hasattr(raw_val_m, "compute_rvq_layer_loss_stats")
     acc_dtype = torch.float64 if DEVICE.type in ("cuda", "cpu") else torch.float32
     total_loss_sum_gpu = torch.zeros((), device=DEVICE, dtype=acc_dtype)
     n_valid_batches_gpu = torch.zeros((), device=DEVICE, dtype=torch.long)
     val_tokens_gpu = torch.zeros((), device=DEVICE, dtype=torch.long)
+    layer_loss_sums_gpu = torch.zeros(num_rvq_l, device=DEVICE, dtype=acc_dtype) if has_l_stats else None
+    layer_tok_cnts_gpu = torch.zeros(num_rvq_l, device=DEVICE, dtype=torch.long) if has_l_stats else None
 
     with torch.no_grad():
         for b_idx, pack in enumerate(batches_iter):
             if 0 < max_batches <= b_idx:
                 break
+            cur_bs = int(pack[0].size(0)) if isinstance(pack, (tuple, list)) else int(pack.size(0))
             with torch.autocast(device_type=DEVICE.type, dtype=amp_dtype):
                 if exec_adapter is not None:
                     logits_flat, target_flat = exec_adapter.forward_epoch_fc(trainer, pack)
@@ -1658,6 +1695,13 @@ async def mortm5_validate(request: Request):
                     ignore_index=PAD_TOKEN_ID,
                     reduction="sum",
                 )
+                if layer_loss_sums_gpu is not None and layer_tok_cnts_gpu is not None:
+                    l_st = raw_val_m.compute_rvq_layer_loss_stats(
+                        logits_flat, target_flat, batch_size=cur_bs, ignore_index=PAD_TOKEN_ID
+                    )
+                    if l_st is not None:
+                        layer_loss_sums_gpu += l_st[0].to(dtype=acc_dtype)
+                        layer_tok_cnts_gpu += l_st[1].to(dtype=torch.long)
             has_valid = valid_cnt > 0
             total_loss_sum_gpu += sum_loss.to(dtype=acc_dtype)
             n_valid_batches_gpu += has_valid.to(dtype=torch.long)
@@ -1670,11 +1714,18 @@ async def mortm5_validate(request: Request):
     val_tokens = int(val_tokens_gpu.item())
     val_loss = float(total_loss_sum_gpu.item()) / max(1, val_tokens)
     val_ppl = math.exp(min(20.0, val_loss))
+    val_layer_losses_std: Dict[str, float] = {}
+    if layer_loss_sums_gpu is not None and layer_tok_cnts_gpu is not None:
+        for l_i, (s_v, c_v) in enumerate(zip(layer_loss_sums_gpu.cpu().tolist(), layer_tok_cnts_gpu.cpu().tolist())):
+            if int(c_v) > 0:
+                val_layer_losses_std[f"L{l_i}"] = float(s_v) / float(c_v)
+    trainer.last_val_layer_losses = val_layer_losses_std
     STATE["verification_loss"] = val_loss
     trainer.last_val_calc_tokens = int(trainer.get_synced_tokens())
     return {
         "val_loss": val_loss,
         "val_ppl": val_ppl,
+        "val_layer_losses": val_layer_losses_std,
         "val_tokens": val_tokens,
         "val_batches": n_batches,
         "step": int(STATE["step"]),
