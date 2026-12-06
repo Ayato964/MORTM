@@ -697,3 +697,139 @@ def test_ddp_2rank_gloo_no_deadlock_on_max_steps_and_epoch_end():
                 assert p.exitcode == 0, f"DDP worker exited with code {p.exitcode} (max_steps={max_steps})"
 
 
+def test_chunk_depth_half_bottleneck_configs_and_exact_param_counts():
+    from mortm import DepthBottleneckSpec, SYMIC_MAIN_MODEL_CONFIGS, resolve_ablation_subdir
+
+    class _MetaProgress:
+        def get_device(self):
+            return torch.device("meta")
+
+    # 1. Verify legacy Chunk 600M (1/4 bottleneck) exact backward compatibility
+    args_legacy = MORTM5Args("configs/models/mortm5/symic_main/symic_chunk_600m.json")
+    assert args_legacy.depth_dim_divisor == 4
+    assert args_legacy.depth_ffn_divisor is None
+    assert "depth_dim_divisor" not in args_legacy.to_dict()
+    assert "depth_ffn_divisor" not in args_legacy.to_dict()
+    m_legacy = build_mortm5_ablation_model(args_legacy, progress=_MetaProgress())
+    assert sum(p.numel() for p in m_legacy.parameters()) == 690_104_421
+    assert sum(p.numel() for p in m_legacy.Wout.depth_decoder.parameters()) == 8_858_112
+
+    # 2. Verify Chunk 600M D2 (Depth 1/2, FFN ratio preserved) JSON == preset & exact params
+    cfg_600m_d2 = SYMIC_MAIN_MODEL_CONFIGS["symic_chunk_600m_d2"]
+    args_600m_d2_json = MORTM5Args(cfg_600m_d2)
+    args_600m_d2_preset = MORTM5Args("symic_chunk_600m_d2")
+    assert args_600m_d2_json.to_dict() == args_600m_d2_preset.to_dict()
+    assert args_600m_d2_json.depth_bottleneck == DepthBottleneckSpec(dim_divisor=2, ffn_divisor=2)
+    assert resolve_ablation_subdir(args_600m_d2_json.name, cfg_600m_d2) == "symic_chunk_600m_d2"
+
+    m_600m_d2 = build_mortm5_ablation_model(args_600m_d2_json, progress=_MetaProgress())
+    q0_600 = m_600m_d2.Wout.depth_decoder.layers[0]
+    assert q0_600.d_model == 768
+    assert q0_600.n_head == 12
+    assert q0_600.ffn.w1.weight.shape == (2048, 768)
+    assert sum(p.numel() for p in m_600m_d2.decoder.parameters()) == 622_923_264
+    assert sum(p.numel() for p in m_600m_d2.Wout.depth_decoder.parameters()) == 37_764_096
+    assert sum(p.numel() for p in m_600m_d2.parameters()) == 719_010_405
+
+    # 3. Verify Chunk 1.4B (Depth 1/2, FFN ratio preserved) JSON == preset/aliases & exact params
+    cfg_1_4b = SYMIC_MAIN_MODEL_CONFIGS["symic_chunk_1.4b"]
+    args_1_4b_json = MORTM5Args(cfg_1_4b)
+    args_1_4b_preset = MORTM5Args("symic_chunk_1.4b")
+    args_1_4b_alias = MORTM5Args("symic_chunk_1_4b")
+    assert args_1_4b_json.to_dict() == args_1_4b_preset.to_dict() == args_1_4b_alias.to_dict()
+    assert resolve_ablation_subdir(args_1_4b_json.name, cfg_1_4b) == "symic_chunk_1_4b"
+    assert resolve_ablation_subdir("", "symic_chunk_1.4b") == "symic_chunk_1_4b"
+
+    m_1_4b = build_mortm5_ablation_model(args_1_4b_json, progress=_MetaProgress())
+    assert m_1_4b.sub_dim == 128
+    q0_1_4b = m_1_4b.Wout.depth_decoder.layers[0]
+    assert q0_1_4b.d_model == 1024
+    assert q0_1_4b.n_head == 16
+    assert q0_1_4b.ffn.w1.weight.shape == (2816, 1024)
+    assert sum(p.numel() for p in m_1_4b.embedding.parameters()) == 4_211_328
+    assert sum(p.numel() for p in m_1_4b.chunk_proj.parameters()) == 4_194_304
+    assert sum(p.numel() for p in m_1_4b.decoder.parameters()) == 1_438_763_008
+    assert sum(p.numel() for p in m_1_4b.Wout.depth_decoder.parameters()) == 68_177_920
+    assert sum(p.numel() for p in m_1_4b.Wout.parameters()) == 139_556_997
+    assert sum(p.numel() for p in m_1_4b.parameters()) == 1_586_725_637
+
+
+def test_depth_bottleneck_spec_validation_and_runtime_causality():
+    from types import SimpleNamespace
+    from mortm import DepthBottleneckSpec, QMORTMDecoderLayer, build_muon_optimizer
+
+    # Invalid divisors must fail fast
+    for bad in (0, -2, True, False, 1.5, "2"):
+        with pytest.raises(ValueError):
+            DepthBottleneckSpec(dim_divisor=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            DepthBottleneckSpec(dim_divisor=2, ffn_divisor=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError):
+            MORTM5Args({"d_model": 128, "num_heads": 4, "depth_dim_divisor": bad})
+
+    # Non-divisible q_d_model % q_num_heads or odd RoPE head_dim must fail fast
+    spec_half = DepthBottleneckSpec(dim_divisor=2, ffn_divisor=2)
+    with pytest.raises(ValueError, match="divisible"):
+        spec_half.resolve_dims(d_model=64, dim_feedforward=128, num_heads=12, use_rope=True)
+    with pytest.raises(ValueError, match="even depth head_dim"):
+        spec_half.resolve_dims(d_model=60, dim_feedforward=120, num_heads=4, use_rope=True)
+
+    # Post-init mutation & to_dict round-trip
+    args = _make_tiny_chunk_args(depth_dim_divisor=2, depth_ffn_divisor=2)
+    assert args.to_dict()["depth_dim_divisor"] == 2
+    assert args.to_dict()["depth_ffn_divisor"] == 2
+    args.depth_ffn_divisor = None
+    assert "depth_ffn_divisor" not in args.to_dict()
+    args.depth_ffn_divisor = 2
+
+    # CPU runtime forward + backward + Muon step + parallel/sequential rollout parity under 1/2 bottleneck
+    torch.manual_seed(2026)
+    model = build_mortm5_ablation_model(args, progress=_CPUProgress())
+    for m in model.Wout.depth_decoder.layers:
+        torch.nn.init.normal_(m.q_up.weight, std=0.05)
+
+    opt = build_muon_optimizer(model, lr=1e-3, verbose=False)
+    tokens = torch.randint(133, 133 + 64, (2, 4 * 16), dtype=torch.long)
+    inp = tokens[:, :-16]
+    tgt = tokens[:, 16:]
+    logits = model(inp, targets=tgt)
+    local_tgt = model.format_training_targets(tgt)
+    loss = torch.nn.functional.cross_entropy(logits.reshape(-1, logits.size(-1)), local_tgt)
+    loss.backward()
+    opt.step()
+    opt.zero_grad(set_to_none=True)
+
+    model.eval()
+    with torch.no_grad():
+        h_dummy = torch.randn(2, args.d_model)
+        tgt_3d = tgt.view(2, 3, 16)
+        step_embs = model._extract_shifted_chunk_embeddings(tgt_3d[:, 1, :])
+        par_logits = model.Wout(h_dummy, step_embs=step_embs.unsqueeze(1)).squeeze(1)
+        for p_idx in range(16):
+            seq_p = model.Wout(h_dummy, step_embs=step_embs, target_pos=p_idx)
+            assert torch.allclose(par_logits[:, p_idx, :], seq_p, atol=1e-4, rtol=1e-3)
+
+    # Duck-typed namespace fallback in QMORTMDecoderLayer
+    ns = SimpleNamespace(
+        d_model=64,
+        dim_feedforward=192,
+        num_heads=4,
+        dropout=0.0,
+        position_length=32,
+        use_rope=True,
+        use_silu=True,
+        use_bias=False,
+        use_moe_decoder=False,
+        use_cross_attention=False,
+        normalize_type="rmsnorm",
+        use_attn_lora=False,
+        use_ffn_lora=False,
+        depth_dim_divisor=2,
+        depth_ffn_divisor=2,
+    )
+    qlayer = QMORTMDecoderLayer(ns, layer_id=0, progress=_CPUProgress())
+    assert qlayer.d_model == 32
+    assert qlayer.ffn.w1.weight.shape == (96, 32)
+
+
+

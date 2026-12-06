@@ -5,6 +5,7 @@ MORTM: Music Oriented Transformer Model (v5.0.0b6 Beta)
 __version__ = "5.0.0b6"
 
 from .models.modules.config import (
+    DepthBottleneckSpec,
     MORTMArgs,
     MORTM5Args,
     MORTM5_ABLATION_PRESETS,
@@ -107,6 +108,7 @@ def __getattr__(name: str):
 
 __all__ = [
     "__version__",
+    "DepthBottleneckSpec",
     "MORTMArgs",
     "MORTM5Args",
     "MORTM5_ABLATION_PRESETS",

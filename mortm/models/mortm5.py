@@ -3353,6 +3353,8 @@ SYMIC_MAIN_MODEL_CONFIGS = {
     "symic_g4l4_320m": "configs/models/mortm5/symic_main/symic_g4l4_320m.json",
     "symic_g4l4_600m": "configs/models/mortm5/symic_main/symic_g4l4_600m.json",
     "symic_chunk_600m": "configs/models/mortm5/symic_main/symic_chunk_600m.json",
+    "symic_chunk_600m_d2": "configs/models/mortm5/symic_main/symic_chunk_600m_d2.json",
+    "symic_chunk_1.4b": "configs/models/mortm5/symic_main/symic_chunk_1.4b.json",
     "octuple_160m": "configs/models/mortm5/symic_main/octuple_160m.json",
     "remi_160m": "configs/models/mortm5/symic_main/remi_160m.json",
 }

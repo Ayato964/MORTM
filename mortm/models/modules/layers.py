@@ -17,6 +17,7 @@ import numpy as np
 
 from .attention import FlashSelfAttentionM, FlashCrossAttentionM, linear, flash_attn_varlen_kvpacked_func
 from .config import (
+    DepthBottleneckSpec,
     MORTMArgs,
     MORTM5Args,
     RVQ_TOKEN_OFFSET,
@@ -1046,10 +1047,23 @@ class MORTMDecoderLayer(nn.Module):
 
 class QMORTMDecoderLayer(MORTMDecoderLayer):
     def __init__(self, args: MORTMArgs, layer_id, progress=None):
-        q_args = deepcopy(args)
-        q_args.d_model = max(1, args.d_model // 4)
-        q_args.dim_feedforward = max(1, args.d_model // 4)
-        q_args.num_heads = max(1, args.num_heads // 4)
+        if hasattr(args, "build_depth_sublayer_args"):
+            q_args = args.build_depth_sublayer_args()
+        else:
+            spec = DepthBottleneckSpec(
+                dim_divisor=getattr(args, "depth_dim_divisor", 4),
+                ffn_divisor=getattr(args, "depth_ffn_divisor", None),
+            )
+            q_d_model, q_ffn, q_heads = spec.resolve_dims(
+                d_model=args.d_model,
+                dim_feedforward=args.dim_feedforward,
+                num_heads=args.num_heads,
+                use_rope=bool(getattr(args, "use_rope", False)),
+            )
+            q_args = deepcopy(args)
+            q_args.d_model = q_d_model
+            q_args.dim_feedforward = q_ffn
+            q_args.num_heads = q_heads
         super().__init__(q_args, layer_id, progress)
 
         self.q_down = nn.Linear(args.d_model, q_args.d_model)

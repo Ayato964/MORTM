@@ -1,7 +1,68 @@
 import copy
+from dataclasses import dataclass
 import json
+import numbers
 import os
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+
+def _parse_positive_int_config(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise ValueError(f"{field_name} must be a positive int, got {value!r}.")
+    int_val = int(value)
+    if int_val < 1:
+        raise ValueError(f"{field_name} must be >= 1, got {int_val}.")
+    return int_val
+
+
+@dataclass(frozen=True)
+class DepthBottleneckSpec:
+    """Immutable value object governing QMORTMDecoderLayer bottleneck scaling and head alignment."""
+
+    dim_divisor: int = 4
+    ffn_divisor: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "dim_divisor", _parse_positive_int_config(self.dim_divisor, "depth_dim_divisor")
+        )
+        if self.ffn_divisor is not None:
+            object.__setattr__(
+                self, "ffn_divisor", _parse_positive_int_config(self.ffn_divisor, "depth_ffn_divisor")
+            )
+
+    def resolve_dims(
+        self,
+        d_model: int,
+        dim_feedforward: int,
+        num_heads: int,
+        use_rope: bool = False,
+    ) -> Tuple[int, int, int]:
+        base_d = _parse_positive_int_config(d_model, "d_model")
+        base_ffn = _parse_positive_int_config(dim_feedforward, "dim_feedforward")
+        base_heads = _parse_positive_int_config(num_heads, "num_heads")
+
+        q_d_model = max(1, base_d // self.dim_divisor)
+        q_num_heads = max(1, base_heads // self.dim_divisor)
+        q_ffn = (
+            max(1, base_d // self.dim_divisor)
+            if self.ffn_divisor is None
+            else max(1, base_ffn // self.ffn_divisor)
+        )
+        if q_d_model % q_num_heads != 0:
+            raise ValueError(
+                f"Resolved depth d_model ({q_d_model}) must be divisible by resolved depth num_heads "
+                f"({q_num_heads}) for d_model={base_d}, num_heads={base_heads}, "
+                f"depth_dim_divisor={self.dim_divisor}."
+            )
+        if use_rope:
+            head_dim = q_d_model // q_num_heads
+            if head_dim < 2 or head_dim % 2 != 0:
+                raise ValueError(
+                    f"RoPE requires an even depth head_dim >= 2, got head_dim={head_dim} "
+                    f"(q_d_model={q_d_model}, q_num_heads={q_num_heads})."
+                )
+        return q_d_model, q_ffn, q_num_heads
 
 
 def _make_ablation_preset(
@@ -93,6 +154,12 @@ _MORTM5_PRESET_ALIASES: Dict[str, str] = {
     "symic_chunk": "symic_chunk_600m",
     "symic_chunk_600m": "symic_chunk_600m",
     "mortm5_symic_chunk_600m": "symic_chunk_600m",
+    "symic_chunk_600m_d2": "symic_chunk_600m_d2",
+    "mortm5_symic_chunk_600m_d2": "symic_chunk_600m_d2",
+    "symic_chunk_1.4b": "symic_chunk_1.4b",
+    "symic_chunk_1_4b": "symic_chunk_1.4b",
+    "mortm5_symic_chunk_1.4b": "symic_chunk_1.4b",
+    "mortm5_symic_chunk_1_4b": "symic_chunk_1.4b",
     "octuple": "octuple_160m",
     "octuple_mmt": "octuple_160m",
     "remi": "remi_160m",
@@ -111,6 +178,9 @@ _MORTM5_ABLATION_SUBDIR_MAP: Dict[str, str] = {
     "symic": "symic_g4l4_160m", "symic_160m": "symic_g4l4_160m", "symic_g4l4_160m": "symic_g4l4_160m", "mortm5_symic_g4l4_160m": "symic_g4l4_160m",
     "symic_600m": "symic_g4l4_600m", "symic_g4l4_600m": "symic_g4l4_600m", "mortm5_symic_g4l4_600m": "symic_g4l4_600m",
     "symic_chunk": "symic_chunk_600m", "symic_chunk_600m": "symic_chunk_600m", "mortm5_symic_chunk_600m": "symic_chunk_600m",
+    "symic_chunk_600m_d2": "symic_chunk_600m_d2", "mortm5_symic_chunk_600m_d2": "symic_chunk_600m_d2",
+    "symic_chunk_1.4b": "symic_chunk_1_4b", "symic_chunk_1_4b": "symic_chunk_1_4b",
+    "mortm5_symic_chunk_1.4b": "symic_chunk_1_4b", "mortm5_symic_chunk_1_4b": "symic_chunk_1_4b",
     "octuple": "octuple_160m", "octuple_mmt": "octuple_160m", "octuple_160m": "octuple_160m", "mortm5_octuple_mmt_160m": "octuple_160m",
     "remi": "remi_160m", "multitrack_remi": "remi_160m", "remi_160m": "remi_160m",
     "mortm5_remi_160m": "remi_160m", "mortm5_multitrack_remi_160m": "remi_160m",
@@ -208,6 +278,62 @@ MORTM5_SYMIC_MAIN_PRESETS: Dict[str, Dict[str, Any]] = {
         "dropout": 0.0,
         "position_length": 134,
         "depth_layers": 4,
+        "norm_type": "rmsnorm",
+        "use_rope": True,
+        "use_silu": True,
+        "use_bias": False,
+        "use_moe_decoder": False,
+    },
+    "symic_chunk_600m_d2": {
+        "name": "MORTM5_SyMIc_Chunk_600M_D2",
+        "tokenizer_key": "m4_g4l4",
+        "model_mode": "chunk",
+        "separate_rvq_layers": True,
+        "use_instrument_tokens": True,
+        "token_offset": 133,
+        "vocab_size": 32901,
+        "vq_groups": 4,
+        "vq_layers": 4,
+        "encoder_layer": 4,
+        "encoder_wout": 128,
+        "codebook_size": 2048,
+        "d_model": 1536,
+        "d_layer": 22,
+        "num_heads": 24,
+        "dim_feedforward": 4096,
+        "dropout": 0.0,
+        "position_length": 134,
+        "depth_layers": 4,
+        "depth_dim_divisor": 2,
+        "depth_ffn_divisor": 2,
+        "norm_type": "rmsnorm",
+        "use_rope": True,
+        "use_silu": True,
+        "use_bias": False,
+        "use_moe_decoder": False,
+    },
+    "symic_chunk_1.4b": {
+        "name": "MORTM5_SyMIc_Chunk_1_4B",
+        "tokenizer_key": "m4_g4l4",
+        "model_mode": "chunk",
+        "separate_rvq_layers": True,
+        "use_instrument_tokens": True,
+        "token_offset": 133,
+        "vocab_size": 32901,
+        "vq_groups": 4,
+        "vq_layers": 4,
+        "encoder_layer": 4,
+        "encoder_wout": 128,
+        "codebook_size": 2048,
+        "d_model": 2048,
+        "d_layer": 28,
+        "num_heads": 32,
+        "dim_feedforward": 5632,
+        "dropout": 0.0,
+        "position_length": 134,
+        "depth_layers": 4,
+        "depth_dim_divisor": 2,
+        "depth_ffn_divisor": 2,
         "norm_type": "rmsnorm",
         "use_rope": True,
         "use_silu": True,
@@ -327,6 +453,37 @@ class MORTMArgs:
         self.grad_checkpoint_tokens: int = (
             16384 if data.get("grad_checkpoint_tokens") is None else int(data["grad_checkpoint_tokens"])
         )
+        self.depth_dim_divisor: int = (
+            4
+            if data.get("depth_dim_divisor") is None
+            else _parse_positive_int_config(data["depth_dim_divisor"], "depth_dim_divisor")
+        )
+        self.depth_ffn_divisor: Optional[int] = (
+            None
+            if data.get("depth_ffn_divisor") is None
+            else _parse_positive_int_config(data["depth_ffn_divisor"], "depth_ffn_divisor")
+        )
+        _ = self.depth_bottleneck
+
+    @property
+    def depth_bottleneck(self) -> DepthBottleneckSpec:
+        return DepthBottleneckSpec(
+            dim_divisor=getattr(self, "depth_dim_divisor", 4),
+            ffn_divisor=getattr(self, "depth_ffn_divisor", None),
+        )
+
+    def build_depth_sublayer_args(self) -> "MORTMArgs":
+        q_d_model, q_ffn, q_heads = self.depth_bottleneck.resolve_dims(
+            d_model=self.d_model,
+            dim_feedforward=self.dim_feedforward,
+            num_heads=self.num_heads,
+            use_rope=bool(getattr(self, "use_rope", False)),
+        )
+        q_args = copy.deepcopy(self)
+        q_args.d_model = q_d_model
+        q_args.dim_feedforward = q_ffn
+        q_args.num_heads = q_heads
+        return q_args
 
     def to_dict(self) -> Dict[str, Any]:
         """設定を JSON シリアライズ可能な辞書として返す。"""
@@ -351,6 +508,13 @@ class MORTMArgs:
         })
         if self.grad_checkpoint_tokens != 16384 or "grad_checkpoint_tokens" in out:
             out["grad_checkpoint_tokens"] = int(self.grad_checkpoint_tokens)
+        spec = self.depth_bottleneck
+        if spec.dim_divisor != 4 or "depth_dim_divisor" in out:
+            out["depth_dim_divisor"] = int(spec.dim_divisor)
+        if spec.ffn_divisor is not None:
+            out["depth_ffn_divisor"] = int(spec.ffn_divisor)
+        else:
+            out.pop("depth_ffn_divisor", None)
         return out
 
 
