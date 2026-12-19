@@ -498,6 +498,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from starlette.responses import JSONResponse
 
+if "ResNetEncoder" not in globals() or "ResNetDecoder" not in globals():
+    from mortm.models.modules.layers import ResNetEncoder, ResNetDecoder
+if "GroupedResidualVQ" not in globals():
+    from vector_quantize_pytorch import GroupedResidualVQ
+
 RVQ_TOKEN_OFFSET = 3
 PAD_TOKEN_ID = 0
 BOS_TOKEN_ID = 1

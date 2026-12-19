@@ -81,8 +81,10 @@ from mortm import (
     PackedOptimizerStep,
     resolve_ablation_subdir,
 )
+from mortm.models.modules.layers import ResNetEncoder, ResNetDecoder
 from mortm.train.datasets import _resolve_symbolic_split_dir
 from mortm.train.train import _compute_exact_epoch_optimizer_steps
+from vector_quantize_pytorch import GroupedResidualVQ
 
 torch.set_float32_matmul_precision("high")
 if torch.cuda.is_available():
@@ -91,92 +93,151 @@ if torch.cuda.is_available():
 
 
 # ============================================================
-# 1. MidiVision (CNN+RVQ Tokenizer) 用損失関数 (後方互換維持)
+# 1. MidiVision (CNN+RVQ Tokenizer) 用損失関数 (run_midi_vision.py 正典準拠)
 # ============================================================
-class MidiVisionLoss(nn.Module):
-    def __init__(self, pos_weight: float = 12.0, onset_weight: float = 2.0, vel_weight: float = 2.0):
-        super().__init__()
-        self.register_buffer("pos_weight", torch.tensor([pos_weight], dtype=torch.float32))
-        self.onset_weight = onset_weight
-        self.vel_weight = vel_weight
-        self.last_metrics: Dict[str, Any] = {}
+try:
+    from run_midi_vision import MidiVisionLoss
+except ImportError:
+    class MidiVisionLoss(nn.Module):
+        """MORTM5 (MidiVision) ピアノロール再構成損失 (run_midi_vision.py と完全同一仕様)"""
 
-    def forward(self, recon_logits: torch.Tensor, target: torch.Tensor, commit_loss: torch.Tensor) -> torch.Tensor:
-        logits_active = recon_logits[:, 0::2].float()
-        pred_vel = torch.sigmoid(recon_logits[:, 1::2].float())
-        target_active = (target[:, 0::2] > 0.5).float()
-        target_vel = target[:, 1::2].float()
+        def __init__(
+            self,
+            pos_weight: float = 10.0,
+            dice_weight: float = 1.0,
+            onset_weight: float = 1.0,
+            vel_weight: float = 5.0,
+            commit_weight: float = 0.25,
+        ):
+            super().__init__()
+            self.pos_weight = pos_weight
+            self.dice_weight = dice_weight
+            self.onset_weight = onset_weight
+            self.vel_weight = vel_weight
+            self.commit_weight = commit_weight
+            self.register_buffer("pos_weight_tensor", torch.tensor([pos_weight]))
+            self.last_metrics: Dict[str, Any] = {}
 
-        bce_active = F.binary_cross_entropy_with_logits(
-            logits_active, target_active, pos_weight=self.pos_weight.to(logits_active.device)
-        )
-        prob_active = torch.sigmoid(logits_active)
-        inter = (prob_active * target_active).sum(dim=(1, 2, 3))
-        union = prob_active.sum(dim=(1, 2, 3)) + target_active.sum(dim=(1, 2, 3))
-        dice_active = (1.0 - (2.0 * inter + 1e-5) / (union + 1e-5)).mean()
-        loss_active = bce_active + dice_active
+        def forward(
+            self,
+            decoded: torch.Tensor,
+            original: torch.Tensor,
+            commit_loss: torch.Tensor,
+        ) -> torch.Tensor:
+            pos_weight = self.pos_weight_tensor.to(decoded.device)
 
-        target_onset = (target_vel > 0.25).float() * target_active
-        onset_mask = target_active > 0.5
-        if onset_mask.any():
-            pred_onset_logit = (pred_vel - 0.375) * 12.0
-            loss_onset = F.binary_cross_entropy_with_logits(pred_onset_logit[onset_mask], target_onset[onset_mask])
-        else:
-            loss_onset = logits_active.new_tensor(0.0)
+            # 1. Note-Active (奇数チャンネル 1, 3, 5, 7)
+            pred_active_logits = decoded[:, 1::2].float()
+            target_active = original[:, 1::2].float()
 
-        onset_sum = target_onset.sum()
-        if onset_sum > 0:
-            vel_diff = ((pred_vel - target_vel) * 2.0).pow(2) * target_onset
-            loss_vel = vel_diff.sum() / (onset_sum + 1e-5)
-        else:
-            loss_vel = logits_active.new_tensor(0.0)
-
-        commit_scalar = commit_loss.float().mean() if isinstance(commit_loss, torch.Tensor) else float(commit_loss)
-        loss_commit = 0.25 * commit_scalar
-
-        with torch.no_grad():
-            pred_bin = (prob_active > 0.5).float()
-            tp = (pred_bin * target_active).sum().item()
-            fp = (pred_bin * (1.0 - target_active)).sum().item()
-            fn = ((1.0 - pred_bin) * target_active).sum().item()
-            recall = tp / (tp + fn + 1e-8) if (tp + fn) > 0 else 0.0
-            precision = tp / (tp + fp + 1e-8) if (tp + fp) > 0 else 0.0
-            f1 = (2.0 * precision * recall / (precision + recall + 1e-8)) if (precision + recall) > 0 else 0.0
-
-            pred_onset_bin = ((pred_vel > 0.375).float() * pred_bin)
-            otp = (pred_onset_bin * target_onset).sum().item()
-            ofp = (pred_onset_bin * (1.0 - target_onset)).sum().item()
-            ofn = ((1.0 - pred_onset_bin) * target_onset).sum().item()
-            onset_recall = otp / (otp + ofn + 1e-8) if (otp + ofn) > 0 else 0.0
-            onset_precision = otp / (otp + ofp + 1e-8) if (otp + ofp) > 0 else 0.0
-            onset_f1 = (
-                2.0 * onset_precision * onset_recall / (onset_precision + onset_recall + 1e-8)
-                if (onset_precision + onset_recall) > 0
-                else 0.0
-            )
-            vel_mae = (
-                (((pred_vel.clamp(0.5, 1.0) - target_vel).abs() * 2.0 * target_onset).sum().item() / (onset_sum.item() + 1e-5))
-                if onset_sum > 0
-                else 0.0
+            bce_active = F.binary_cross_entropy_with_logits(
+                pred_active_logits, target_active, pos_weight=pos_weight
             )
 
-        total_loss = loss_active + self.onset_weight * loss_onset + self.vel_weight * loss_vel + loss_commit
-        self.last_metrics = {
-            "f1": f1,
-            "recall": recall,
-            "precision": precision,
-            "onset_f1": onset_f1,
-            "onset_recall": onset_recall,
-            "onset_precision": onset_precision,
-            "vel_mae": vel_mae,
-            "bce": bce_active.item(),
-            "dice": dice_active.item(),
-            "onset_loss": loss_onset.item(),
-            "vel_loss": loss_vel.item(),
-            "commit": commit_scalar.item() if isinstance(commit_scalar, torch.Tensor) else float(commit_scalar),
-            "total": total_loss.item(),
-        }
-        return total_loss
+            prob_active = torch.sigmoid(pred_active_logits)
+            inter_active = (prob_active * target_active).sum(dim=(-2, -1))
+            card_active = prob_active.sum(dim=(-2, -1)) + target_active.sum(dim=(-2, -1))
+            dice_active = (1.0 - (2.0 * inter_active + 1e-5) / (card_active + 1e-5)).mean()
+
+            loss_active = bce_active + self.dice_weight * dice_active
+
+            # 2. Onset + Velocity (偶数チャンネル 0, 2, 4, 6)
+            pred_vel_logits = decoded[:, 0::2].float()
+            pred_vel = torch.sigmoid(pred_vel_logits)
+            target_vel = original[:, 0::2].float()
+            target_onset = (target_vel >= 0.5).float()
+            onset_sum = target_onset.sum()
+
+            vel_sample_weight = torch.where(target_onset > 0.5, pos_weight, 1.0)
+            bce_onset_vel = F.binary_cross_entropy_with_logits(
+                pred_vel_logits, target_vel, weight=vel_sample_weight
+            )
+
+            onset_tp_prob = (pred_vel * 2.0).clamp(max=1.0)
+            onset_prob = torch.where(target_onset > 0.5, onset_tp_prob, pred_vel)
+            inter_onset = (onset_prob * target_onset).sum(dim=(-2, -1))
+            card_onset = onset_prob.sum(dim=(-2, -1)) + target_onset.sum(dim=(-2, -1))
+            dice_onset = (1.0 - (2.0 * inter_onset + 1e-5) / (card_onset + 1e-5)).mean()
+
+            if onset_sum > 0:
+                hinge_onset = (F.relu(0.52 - pred_vel) * target_onset).sum() / (onset_sum + 1e-5)
+                vel_diff = F.smooth_l1_loss(pred_vel, target_vel, reduction="none") * target_onset
+                loss_vel = vel_diff.sum() / (onset_sum + 1e-5)
+            else:
+                hinge_onset = pred_vel.sum() * 0.0
+                loss_vel = pred_vel.sum() * 0.0
+
+            prob_active_det = prob_active.detach()
+            pred_attack_edge = F.pad(
+                F.relu(prob_active_det[..., 1:] - prob_active_det[..., :-1]),
+                (1, 0),
+                value=0.0,
+            )
+            allowed_onset_env = torch.maximum(pred_attack_edge, target_onset)
+            ghost_onset = F.relu(pred_vel - allowed_onset_env)
+            loss_sync_suppress = ghost_onset.sum() / (pred_vel.detach().sum() + onset_sum + 1e-5)
+
+            inter_sync = (onset_tp_prob[..., 1:] * pred_attack_edge[..., 1:]).sum(dim=(-2, -1))
+            card_sync = onset_tp_prob[..., 1:].sum(dim=(-2, -1)) + pred_attack_edge[..., 1:].sum(dim=(-2, -1))
+            loss_sync_edge = (1.0 - (2.0 * inter_sync + 1e-5) / (card_sync + 1e-5)).mean()
+            loss_sync = loss_sync_suppress + 0.5 * loss_sync_edge
+
+            loss_onset = bce_onset_vel + self.dice_weight * dice_onset + hinge_onset + loss_sync
+
+            # 3. RVQ Commitment
+            commit_scalar = commit_loss.mean() if isinstance(commit_loss, torch.Tensor) else commit_loss
+            loss_commit = commit_scalar * self.commit_weight
+
+            # 4. メトリクス計算
+            with torch.no_grad():
+                pred_active_bin = (prob_active >= 0.5).float()
+                tp = (pred_active_bin * target_active).sum().item()
+                fp = (pred_active_bin * (1.0 - target_active)).sum().item()
+                fn = ((1.0 - pred_active_bin) * target_active).sum().item()
+                recall = tp / (tp + fn + 1e-8) if (tp + fn) > 0 else 0.0
+                precision = tp / (tp + fp + 1e-8) if (tp + fp) > 0 else 0.0
+                f1 = (2.0 * precision * recall / (precision + recall + 1e-8)) if (precision + recall) > 0 else 0.0
+
+                pred_onset_bin = (pred_vel >= 0.5).float()
+                otp = (pred_onset_bin * target_onset).sum().item()
+                ofp = (pred_onset_bin * (1.0 - target_onset)).sum().item()
+                ofn = ((1.0 - pred_onset_bin) * target_onset).sum().item()
+                onset_recall = otp / (otp + ofn + 1e-8) if (otp + ofn) > 0 else 0.0
+                onset_precision = otp / (otp + ofp + 1e-8) if (otp + ofp) > 0 else 0.0
+                onset_f1 = (
+                    2.0 * onset_precision * onset_recall / (onset_precision + onset_recall + 1e-8)
+                    if (onset_precision + onset_recall) > 0 else 0.0
+                )
+
+                vel_mae = (
+                    ((pred_vel.clamp(0.5, 1.0) - target_vel).abs() * 2.0 * target_onset).sum().item()
+                    / (onset_sum.item() + 1e-5)
+                    if onset_sum > 0 else 0.0
+                )
+
+            total_loss = (
+                loss_active
+                + self.onset_weight * loss_onset
+                + self.vel_weight * loss_vel
+                + loss_commit
+            )
+
+            self.last_metrics = {
+                "f1": f1,
+                "recall": recall,
+                "precision": precision,
+                "onset_f1": onset_f1,
+                "onset_recall": onset_recall,
+                "onset_precision": onset_precision,
+                "vel_mae": vel_mae,
+                "bce": bce_active.item(),
+                "dice": dice_active.item(),
+                "onset_loss": loss_onset.item(),
+                "vel_loss": loss_vel.item(),
+                "commit": commit_scalar.item() if isinstance(commit_scalar, torch.Tensor) else float(commit_scalar),
+                "total": total_loss.item(),
+            }
+            return total_loss
 
 
 # ============================================================
