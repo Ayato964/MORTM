@@ -1,9 +1,13 @@
 import copy
 from dataclasses import dataclass
 import json
+import math
 import numbers
 import os
 from typing import Any, Dict, List, Optional, Tuple, Union
+
+
+SUPPORTED_VQ_TYPES = frozenset({"grouped", "factorized"})
 
 
 def _parse_positive_int_config(value: Any, field_name: str) -> int:
@@ -13,6 +17,122 @@ def _parse_positive_int_config(value: Any, field_name: str) -> int:
     if int_val < 1:
         raise ValueError(f"{field_name} must be >= 1, got {int_val}.")
     return int_val
+
+
+def _parse_unit_float_config(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError(f"{field_name} must be a finite float in [0.0, 1.0], got {value!r}.")
+    float_val = float(value)
+    if not math.isfinite(float_val) or not (0.0 <= float_val <= 1.0):
+        raise ValueError(f"{field_name} must be finite and in [0.0, 1.0], got {float_val!r}.")
+    return float_val
+
+
+def _parse_vq_type_config(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"vq_type must be a string in {sorted(SUPPORTED_VQ_TYPES)}, got {value!r}.")
+    normalized = value.strip().lower()
+    if normalized not in SUPPORTED_VQ_TYPES:
+        raise ValueError(f"vq_type must be one of {sorted(SUPPORTED_VQ_TYPES)}, got {value!r}.")
+    return normalized
+
+
+@dataclass(frozen=True)
+class MidiVisionVQSpec:
+    """Immutable value object describing MidiVision quantizer configuration and invariants."""
+
+    vq_type: str = "grouped"
+    encoder_wout: int = 128
+    vq_groups: int = 4
+    num_quantizers: int = 4
+    codebook_dim: int = 32
+    codebook_size: int = 2048
+    quantizer_dropout: float = 0.0
+    use_pre_vq_norm: bool = True
+
+    def __post_init__(self) -> None:
+        vq_type = _parse_vq_type_config(self.vq_type)
+        encoder_wout = _parse_positive_int_config(self.encoder_wout, "encoder_wout")
+        vq_groups = _parse_positive_int_config(self.vq_groups, "vq_groups")
+        num_quantizers = _parse_positive_int_config(self.num_quantizers, "num_quantizers")
+        codebook_dim = _parse_positive_int_config(self.codebook_dim, "codebook_dim")
+        codebook_size = _parse_positive_int_config(self.codebook_size, "codebook_size")
+        if codebook_size < 2:
+            raise ValueError(f"codebook_size must be >= 2, got {codebook_size}.")
+        quantizer_dropout = _parse_unit_float_config(self.quantizer_dropout, "quantizer_dropout")
+        use_pre_vq_norm = bool(self.use_pre_vq_norm)
+
+        if encoder_wout % vq_groups != 0:
+            raise ValueError(
+                f"encoder_wout ({encoder_wout}) must be divisible by vq_groups ({vq_groups})."
+            )
+        group_dim = encoder_wout // vq_groups
+        if vq_type == "factorized" and vq_groups != 1:
+            raise ValueError(
+                f"vq_type='factorized' requires vq_groups == 1, got {vq_groups}."
+            )
+        if vq_type == "grouped":
+            if codebook_dim != group_dim:
+                raise ValueError(
+                    f"vq_type='grouped' requires codebook_dim == encoder_wout // vq_groups "
+                    f"({group_dim}), got {codebook_dim}."
+                )
+            if quantizer_dropout != 0.0:
+                raise ValueError(
+                    f"vq_type='grouped' requires quantizer_dropout == 0.0, got {quantizer_dropout}."
+                )
+
+        object.__setattr__(self, "vq_type", vq_type)
+        object.__setattr__(self, "encoder_wout", encoder_wout)
+        object.__setattr__(self, "vq_groups", vq_groups)
+        object.__setattr__(self, "num_quantizers", num_quantizers)
+        object.__setattr__(self, "codebook_dim", codebook_dim)
+        object.__setattr__(self, "codebook_size", codebook_size)
+        object.__setattr__(self, "quantizer_dropout", quantizer_dropout)
+        object.__setattr__(self, "use_pre_vq_norm", use_pre_vq_norm)
+
+    @property
+    def pre_vq_norm_dim(self) -> int:
+        return self.encoder_wout // self.vq_groups
+
+    @classmethod
+    def from_args(cls, args: Any) -> "MidiVisionVQSpec":
+        existing = getattr(args, "vq_spec", None)
+        if isinstance(existing, cls):
+            return existing
+
+        encoder_wout = _parse_positive_int_config(getattr(args, "encoder_wout", 512), "encoder_wout")
+        vq_groups = _parse_positive_int_config(getattr(args, "vq_groups", 4), "vq_groups")
+        if encoder_wout % vq_groups != 0:
+            raise ValueError(
+                f"encoder_wout ({encoder_wout}) must be divisible by vq_groups ({vq_groups})."
+            )
+        raw_num_q = getattr(args, "encoder_layer", None)
+        if raw_num_q is None:
+            raw_num_q = getattr(args, "vq_layers", 2)
+        raw_vq_type = getattr(args, "vq_type", "grouped")
+        vq_type = "grouped" if raw_vq_type is None else raw_vq_type
+        if isinstance(vq_type, str) and not vq_type.strip():
+            vq_type = "grouped"
+        raw_cb_dim = getattr(args, "codebook_dim", None)
+        codebook_dim = encoder_wout // vq_groups if raw_cb_dim is None else raw_cb_dim
+        raw_cb_size = getattr(args, "codebook_size", 1024)
+        codebook_size = 1024 if raw_cb_size is None else raw_cb_size
+        raw_qd = getattr(args, "quantizer_dropout", 0.0)
+        quantizer_dropout = 0.0 if raw_qd is None else raw_qd
+        raw_pre_norm = getattr(args, "use_pre_vq_norm", True)
+        use_pre_vq_norm = True if raw_pre_norm is None else bool(raw_pre_norm)
+
+        return cls(
+            vq_type=vq_type,
+            encoder_wout=encoder_wout,
+            vq_groups=vq_groups,
+            num_quantizers=raw_num_q,
+            codebook_dim=codebook_dim,
+            codebook_size=codebook_size,
+            quantizer_dropout=quantizer_dropout,
+            use_pre_vq_norm=use_pre_vq_norm,
+        )
 
 
 @dataclass(frozen=True)
@@ -592,6 +712,14 @@ class MORTM5Args(MORTMArgs):
         self.vq_groups = 4 if data.get("vq_groups") is None else int(data["vq_groups"])
         self.encoder_layer = 2 if data.get("encoder_layer") is None else int(data["encoder_layer"])
         self.vq_layers = int(data.get("vq_layers", self.encoder_layer))
+        raw_vq_type = data.get("vq_type")
+        self.vq_type: str = "grouped" if raw_vq_type is None else _parse_vq_type_config(raw_vq_type)
+        raw_quantizer_dropout = data.get("quantizer_dropout")
+        self.quantizer_dropout: float = (
+            0.0
+            if raw_quantizer_dropout is None
+            else _parse_unit_float_config(raw_quantizer_dropout, "quantizer_dropout")
+        )
         self.codebook_size = 1024 if data.get("codebook_size") is None else int(data["codebook_size"])
         self.use_pre_vq_norm = True if data.get("use_pre_vq_norm") is None else bool(data["use_pre_vq_norm"])
 
@@ -629,6 +757,26 @@ class MORTM5Args(MORTMArgs):
                 or str(self.tokenizer_key or "").lower() in {"octuple", "octuple_mmt", "remi", "multitrack_remi"},
             )
         )
+        raw_codebook_dim = data.get("codebook_dim")
+        if raw_codebook_dim is None:
+            self.codebook_dim: int = (
+                max(1, self.encoder_wout // self.vq_groups) if self.vq_groups > 0 else 1
+            )
+        else:
+            self.codebook_dim = _parse_positive_int_config(raw_codebook_dim, "codebook_dim")
+        if not self.symbolic_vocab and self.model_mode not in ("octuple", "remi"):
+            self.vq_spec: Optional[MidiVisionVQSpec] = MidiVisionVQSpec(
+                vq_type=self.vq_type,
+                encoder_wout=self.encoder_wout,
+                vq_groups=self.vq_groups,
+                num_quantizers=self.encoder_layer,
+                codebook_dim=self.codebook_dim,
+                codebook_size=self.codebook_size,
+                quantizer_dropout=self.quantizer_dropout,
+                use_pre_vq_norm=self.use_pre_vq_norm,
+            )
+        else:
+            self.vq_spec = None
 
         self.separate_rvq_layers: bool = bool(data.get("separate_rvq_layers", False))
         self.depth_layers: int = int(data.get("depth_layers", 4))
@@ -734,6 +882,13 @@ class MORTM5Args(MORTMArgs):
             "bottle_channel": int(self.bottle_channel),
             "use_pre_vq_norm": bool(self.use_pre_vq_norm),
         })
+        default_codebook_dim = self.encoder_wout // self.vq_groups if self.vq_groups > 0 else 0
+        if self.vq_type != "grouped" or "vq_type" in out:
+            out["vq_type"] = str(self.vq_type)
+        if self.codebook_dim != default_codebook_dim or "codebook_dim" in out:
+            out["codebook_dim"] = int(self.codebook_dim)
+        if self.quantizer_dropout != 0.0 or "quantizer_dropout" in out:
+            out["quantizer_dropout"] = float(self.quantizer_dropout)
         if self.model_mode == "octuple":
             out["octuple_attr_sizes"] = [int(x) for x in self.octuple_attr_sizes]
         if self.model_mode == "remi":

@@ -76,6 +76,16 @@ TOKENIZER_CONFIGS: Dict[str, Dict[str, str]] = {
         "config": "configs/models/mortm5/m4_deeprvq_g4l4_d128_k2048.json",
         "ckpt": "out/models/mortm5/m4_deeprvq_g4l4_d128_k2048/MORTM5.M4_DeepRVQ_G4L4_D128_K2048_latest.pth",
     },
+    "m5_g1l8": {
+        "config": "configs/models/mortm5/m5_factorized_g1l8_d128_k2048.json",
+        "ckpt": "out/models/mortm5/m5_factorized_g1l8_d128_k2048/MORTM5.M5_Factorized_G1L8_D128_K2048_latest.pth",
+    },
+}
+
+DEFAULT_TOKENIZER_BY_GROUPS: Dict[int, str] = {
+    1: "m5_g1l8",
+    4: "m4_g4l4",
+    8: "m3_g8l2",
 }
 
 
@@ -336,7 +346,7 @@ class Mortm5MidiGenerator:
         )
         vq_model: Optional[MidiVision] = None
         if not is_symbolic:
-            tok_key = m_args.tokenizer_key or ("m4_g4l4" if m_args.vq_groups == 4 else "m3_g8l2")
+            tok_key = m_args.tokenizer_key or DEFAULT_TOKENIZER_BY_GROUPS.get(int(m_args.vq_groups), "m3_g8l2")
             if tok_key not in TOKENIZER_CONFIGS:
                 raise KeyError(
                     f"Unknown RVQ tokenizer_key '{tok_key}'. Available: {sorted(TOKENIZER_CONFIGS.keys())}"

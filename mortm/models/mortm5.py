@@ -14,11 +14,12 @@ from .modules.config import (
     SLOT_CODE_EMPTY,
     OCTUPLE_DEFAULT_ATTR_SIZES,
     REMI_DEFAULT_ATTR_SIZES,
+    MidiVisionVQSpec,
     slot_code_to_token_id,
     token_id_to_slot_code,
 )
 from .modules.attention import pad_input, unpad_input, _get_default_device
-from vector_quantize_pytorch import GroupedResidualVQ
+from .modules.vq import build_midivision_quantizer
 import torch.distributed as dist
 from typing import Callable, Dict, Optional, Sequence, Tuple, Union
 import numpy as np
@@ -33,36 +34,24 @@ class MidiVision(nn.Module):
         if sync_codebook is None:
             sync_codebook = dist.is_available() and dist.is_initialized()
 
-        self.vq_groups = getattr(args, "vq_groups", 4)
-        self.num_quantizers = getattr(args, "encoder_layer", 2)
-        assert args.encoder_wout % self.vq_groups == 0, (
-            f"encoder_wout ({args.encoder_wout}) must be divisible by vq_groups ({self.vq_groups})"
-        )
-        self.codebook_dim = args.encoder_wout // self.vq_groups
-        self.codebook_size = getattr(args, "codebook_size", 1024)
+        spec = MidiVisionVQSpec.from_args(args)
+        self.vq_spec = spec
+        self.vq_type = spec.vq_type
+        self.vq_groups = spec.vq_groups
+        self.num_quantizers = spec.num_quantizers
+        self.codebook_dim = spec.codebook_dim
+        self.pre_vq_norm_dim = spec.pre_vq_norm_dim
+        self.codebook_size = spec.codebook_size
+        self.quantizer_dropout = spec.quantizer_dropout
         self.token_offset = getattr(args, "token_offset", RVQ_TOKEN_OFFSET)
 
-        # 各グループ(codebook_dim次元)ごとに独立してLayerNorm(アフィンなし)を適用する。
+        # 各グループ(pre_vq_norm_dim次元)ごとに独立してLayerNorm(アフィンなし)を適用する。
         # elementwise_affine=False により量子化入力の分散を厳密に 1.0 に固定し、スケール膨張とCommit Loss肥大化を根絶する。
-        self.pre_vq_norm = nn.LayerNorm(self.codebook_dim, elementwise_affine=False)
+        self.pre_vq_norm = nn.LayerNorm(self.pre_vq_norm_dim, elementwise_affine=False)
 
-        self.rvq = GroupedResidualVQ(
-            dim=args.encoder_wout,
-            groups=self.vq_groups,
-            codebook_dim=self.codebook_dim,
-            num_quantizers=self.num_quantizers,
-            codebook_size=self.codebook_size,
-            sync_codebook=sync_codebook,
-            # 複数ビッグバッチを跨いでコードブックを安定保持するため長寿命EMA (decay=0.999) を使用
-            threshold_ema_dead_code=0.05,
-            # rotation_trick: 残差0時の勾配爆発を防ぐため Straight-Through を使用
-            rotation_trick=False,
-            kmeans_init=True,
-            kmeans_iters=10,
-            decay=0.999,
-        )
+        self.rvq = build_midivision_quantizer(spec, sync_codebook=sync_codebook)
 
-        self.use_pre_vq_norm = getattr(args, "use_pre_vq_norm", True)
+        self.use_pre_vq_norm = spec.use_pre_vq_norm
         self.decoder = ResNetDecoder(args)
 
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):
@@ -80,14 +69,14 @@ class MidiVision(nn.Module):
         z = self.encoder(x)
         if getattr(self, "use_pre_vq_norm", True):
             orig_shape = z.shape
-            # グループ単位で正規化: [..., encoder_wout] -> [..., vq_groups, codebook_dim] -> [..., encoder_wout]
+            # グループ単位で正規化: [..., encoder_wout] -> [..., vq_groups, pre_vq_norm_dim] -> [..., encoder_wout]
             return self.pre_vq_norm(
-                z.reshape(*orig_shape[:-1], self.vq_groups, self.codebook_dim)
+                z.reshape(*orig_shape[:-1], self.vq_groups, self.pre_vq_norm_dim)
             ).reshape(orig_shape)
         return z
 
     def _format_rvq_tokens(self, tokens: Tensor, include_offset: bool = True) -> Tensor:
-        # GroupedResidualVQ の tokens は [groups, B, (S,), num_quantizers] (各値 [0, codebook_size)) で返るため
+        # 量子化器の tokens は [groups, B, (S,), num_quantizers] (各値 [0, codebook_size)) で返るため
         # レイヤー順 (Coarse-to-Fine) の [B, (S,), num_quantizers, groups] に並べ替え、
         # token_offset + g * codebook_size の語彙オフセットを加算して [B, (S,), num_quantizers * groups] に整形する
         offset_base = getattr(self, "token_offset", RVQ_TOKEN_OFFSET) if include_offset else 0
@@ -106,7 +95,12 @@ class MidiVision(nn.Module):
         return self._format_rvq_tokens(tokens, include_offset=include_offset)
 
     @torch.inference_mode()
-    def decode_tokens(self, tokens: Tensor, token_offset: Optional[int] = None) -> Tensor:
+    def decode_tokens(
+        self,
+        tokens: Tensor,
+        token_offset: Optional[int] = None,
+        num_active_layers: Optional[int] = None,
+    ) -> Tensor:
         """
         離散トークン列からピアノロールロジット [N_chunks, 8, 128, 24] を復元する。
         separate_rvq_layers=False (G*K) と True (L*G*K) の両方のトークン列をそのままデコード可能。
@@ -151,12 +145,12 @@ class MidiVision(nn.Module):
         local_indices = (shifted % self.codebook_size).long()
         # [N_chunks, L, G] -> [G, N_chunks, L]
         raw_indices = local_indices.movedim(-1, 0).contiguous()
-        x_q = self.rvq.get_output_from_indices(raw_indices)
+        x_q = self.rvq.decode_from_indices(raw_indices, num_active_layers=num_active_layers)
         return self.decoder(x_q)
 
-    def forward(self, x: Tensor):
+    def forward(self, x: Tensor, num_active_layers: Optional[int] = None):
         z_norm = self._encode_latent(x)
-        x_q, tokens, commit_loss = self.rvq(z_norm)
+        x_q, tokens, commit_loss = self.rvq(z_norm, num_active_layers=num_active_layers)
         tokens = self._format_rvq_tokens(tokens, include_offset=True)
         commit_loss = commit_loss.mean()
 

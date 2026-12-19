@@ -115,6 +115,18 @@ DEFAULT_MODELS = {
             "MORTM5.m4_g4l4_tokenizer_cached.pth",
         ],
     },
+    "m5_g1l8": {
+        "config": "configs/models/mortm5/m5_factorized_g1l8_d128_k2048.json",
+        "ckpt": _resolve_existing_path([
+            "out/models/mortm5/m5_factorized_g1l8_d128_k2048/MORTM5.M5_Factorized_G1L8_D128_K2048_latest.pth",
+            "out/models/mortm5/M5/MORTM5.M5_Factorized_G1L8_D128_K2048_latest.pth",
+        ]),
+        "drive_ckpt_names": [
+            "MORTM5.M5_Factorized_G1L8_D128_K2048_latest.pth",
+            "MORTM5.M5_Factorized_G1L8_D128_K2048.checkpoint.pt",
+            "MORTM5.m5_g1l8_tokenizer_cached.pth",
+        ],
+    },
 }
 
 DEFAULT_SPLITS = {
@@ -477,12 +489,13 @@ class ModelWriterState:
 # Colab Remote GPU Worker Hot-Patch & Client Logic (Google Drive Direct Save)
 # ==============================================================================
 TOKENIZER_HOT_PATCH = """
-import io, json, os, time, zlib, threading
+import contextlib, io, json, os, time, zlib, threading
 from pathlib import Path
 from types import SimpleNamespace
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from starlette.responses import JSONResponse
 
 RVQ_TOKEN_OFFSET = 3
@@ -490,31 +503,260 @@ PAD_TOKEN_ID = 0
 BOS_TOKEN_ID = 1
 EOS_TOKEN_ID = 2
 
+class _HotFactorizedVQStage(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        codebook_size: int,
+        codebook_dim: int,
+        decay: float = 0.999,
+        eps: float = 1e-5,
+        threshold_ema_dead_code: float = 0.05,
+        kmeans_init: bool = True,
+        kmeans_iters: int = 10,
+    ):
+        super().__init__()
+        self.dim = int(dim)
+        self.codebook_size = int(codebook_size)
+        self.codebook_dim = int(codebook_dim)
+        self.decay = float(decay)
+        self.eps = float(eps)
+        self.threshold_ema_dead_code = float(threshold_ema_dead_code)
+        self.kmeans_init = bool(kmeans_init)
+        self.kmeans_iters = int(kmeans_iters)
+        self.in_proj = nn.utils.parametrizations.weight_norm(nn.Linear(self.dim, self.codebook_dim, bias=True))
+        self.out_proj = nn.utils.parametrizations.weight_norm(nn.Linear(self.codebook_dim, self.dim, bias=True))
+        init_embed = (
+            torch.zeros(self.codebook_size, self.codebook_dim, dtype=torch.float32)
+            if self.kmeans_init
+            else torch.randn(self.codebook_size, self.codebook_dim, dtype=torch.float32) * (self.codebook_dim ** -0.5)
+        )
+        self.register_buffer("initted", torch.tensor(not self.kmeans_init, dtype=torch.bool))
+        self.register_buffer("cluster_size", torch.ones(self.codebook_size, dtype=torch.float32))
+        self.register_buffer("embed_avg", init_embed.clone())
+        self.register_buffer("embed", init_embed.clone())
+
+    @torch.no_grad()
+    def _init_kmeans_(self, flat_ze: torch.Tensor) -> None:
+        samples = flat_ze.float()
+        num_samples = int(samples.size(0))
+        if num_samples == 0:
+            return
+        if num_samples >= self.codebook_size:
+            perm = torch.randperm(num_samples, device=samples.device)[: self.codebook_size]
+            centroids = samples[perm].clone()
+        else:
+            idx = torch.randint(0, num_samples, (self.codebook_size,), device=samples.device)
+            centroids = samples[idx].clone()
+        s_norm = F.normalize(samples, dim=-1, eps=self.eps)
+        counts = torch.ones(self.codebook_size, dtype=torch.float32, device=samples.device)
+        for _ in range(self.kmeans_iters):
+            c_norm = F.normalize(centroids, dim=-1, eps=self.eps)
+            assign = torch.argmax(s_norm @ c_norm.t(), dim=-1)
+            one_hot = F.one_hot(assign, self.codebook_size).float()
+            counts = one_hot.sum(dim=0)
+            sums = one_hot.t() @ samples
+            non_empty = counts > 0
+            if non_empty.any():
+                centroids[non_empty] = sums[non_empty] / counts[non_empty].unsqueeze(-1)
+            empty = ~non_empty
+            if empty.any():
+                ridx = torch.randint(0, num_samples, (int(empty.sum().item()),), device=samples.device)
+                centroids[empty] = samples[ridx]
+        self.embed.copy_(centroids)
+        self.embed_avg.copy_(centroids * counts.unsqueeze(-1))
+        self.cluster_size.copy_(counts.clamp_min(1.0))
+        self.initted.fill_(True)
+
+    def forward(self, residual: torch.Tensor, active_mask=None):
+        z_e = self.in_proj(residual)
+        ac_ctx = (
+            torch.autocast(device_type=residual.device.type, enabled=False)
+            if residual.device.type in ("cuda", "cpu")
+            else contextlib.nullcontext()
+        )
+        with ac_ctx:
+            z_e_f = z_e.float()
+            has_active = active_mask is not None and bool((active_mask > 0.5).any())
+            active_ze = z_e_f[active_mask > 0.5] if has_active else z_e_f
+            if self.training and not bool(self.initted) and active_ze.size(0) > 0:
+                self._init_kmeans_(active_ze.detach())
+            z_e_norm = F.normalize(z_e_f, dim=-1, eps=self.eps)
+            cb_norm = F.normalize(self.embed.float(), dim=-1, eps=self.eps)
+            indices = torch.argmax(z_e_norm @ cb_norm.t(), dim=-1)
+            if self.training:
+                one_hot = F.one_hot(indices, self.codebook_size).float()
+                if active_mask is not None:
+                    one_hot = one_hot * active_mask.float().unsqueeze(-1)
+                cnt = one_hot.sum(dim=0)
+                esum = one_hot.t() @ z_e_f.detach()
+                if float(cnt.sum().item()) > 0.0:
+                    self.cluster_size.mul_(self.decay).add_(cnt, alpha=1.0 - self.decay)
+                    self.embed_avg.mul_(self.decay).add_(esum, alpha=1.0 - self.decay)
+                    total_n = self.cluster_size.sum()
+                    smoothed = (self.cluster_size + self.eps) / (total_n + self.codebook_size * self.eps) * total_n
+                    self.embed.copy_(self.embed_avg / smoothed.unsqueeze(-1))
+                    if self.threshold_ema_dead_code > 0.0:
+                        dead = self.cluster_size < self.threshold_ema_dead_code
+                        if dead.any() and active_ze.size(0) > 0:
+                            num_dead = int(dead.sum().item())
+                            ridx = torch.randint(0, active_ze.size(0), (num_dead,), device=active_ze.device)
+                            repl = active_ze.detach()[ridx]
+                            self.embed[dead] = repl
+                            self.embed_avg[dead] = repl * self.threshold_ema_dead_code
+                            self.cluster_size[dead] = self.threshold_ema_dead_code
+            z_q_low = F.embedding(indices, self.embed)
+            commit_per_item = F.mse_loss(z_e_f, z_q_low.detach(), reduction="none").mean(dim=-1)
+        z_q_st = z_e + (z_q_low.to(dtype=z_e.dtype) - z_e).detach()
+        z_q_out = self.out_proj(z_q_st)
+        return z_q_out, indices, commit_per_item
+
+    def decode_indices(self, indices: torch.Tensor) -> torch.Tensor:
+        z_q_low = F.embedding(indices, self.embed).to(dtype=self.out_proj.weight.dtype)
+        return self.out_proj(z_q_low)
+
+class _HotFactorizedResidualVQ(nn.Module):
+    def __init__(
+        self,
+        *,
+        dim: int,
+        num_quantizers: int,
+        codebook_size: int,
+        codebook_dim: int,
+        quantizer_dropout: float = 0.0,
+        threshold_ema_dead_code: float = 0.05,
+        kmeans_init: bool = True,
+        kmeans_iters: int = 10,
+        decay: float = 0.999,
+        eps: float = 1e-5,
+    ):
+        super().__init__()
+        self.dim = int(dim)
+        self.num_quantizers = int(num_quantizers)
+        self.codebook_size = int(codebook_size)
+        self.codebook_dim = int(codebook_dim)
+        self.quantizer_dropout = float(quantizer_dropout)
+        self.layers = nn.ModuleList([
+            _HotFactorizedVQStage(
+                dim=self.dim,
+                codebook_size=self.codebook_size,
+                codebook_dim=self.codebook_dim,
+                decay=decay,
+                eps=eps,
+                threshold_ema_dead_code=threshold_ema_dead_code,
+                kmeans_init=kmeans_init,
+                kmeans_iters=kmeans_iters,
+            )
+            for _ in range(self.num_quantizers)
+        ])
+
+    def forward(self, z: torch.Tensor, num_active_layers=None):
+        if z.dim() not in (2, 3):
+            raise ValueError(f"FactorizedResidualVQ expects 2D or 3D tensor, got {tuple(z.shape)}")
+        flat_z = z.reshape(-1, z.size(-1))
+        n_items = flat_z.size(0)
+        if num_active_layers is not None:
+            n_val = int(num_active_layers)
+            if not (1 <= n_val <= self.num_quantizers):
+                raise ValueError(f"num_active_layers must be in [1, {self.num_quantizers}], got {n_val}")
+            n_q = torch.full((n_items,), n_val, dtype=torch.long, device=z.device)
+        elif self.training and self.quantizer_dropout > 0.0:
+            drop_mask = torch.rand(n_items, device=z.device) < self.quantizer_dropout
+            rand_cutoff = torch.randint(1, self.num_quantizers + 1, (n_items,), device=z.device)
+            n_q = torch.where(drop_mask, rand_cutoff, torch.full((n_items,), self.num_quantizers, dtype=torch.long, device=z.device))
+        else:
+            n_q = torch.full((n_items,), self.num_quantizers, dtype=torch.long, device=z.device)
+        residual = flat_z
+        z_q_sum = torch.zeros_like(flat_z)
+        commit_sum = torch.zeros((), dtype=torch.float32, device=z.device)
+        active_layer_count = 0
+        all_indices = []
+        for l, layer in enumerate(self.layers):
+            active_l = l < n_q
+            active_f = active_l.float()
+            z_q_l, idx_l, commit_l = layer(residual, active_mask=active_f)
+            z_q_sum = z_q_sum + z_q_l * active_l.to(dtype=z_q_l.dtype).unsqueeze(-1)
+            residual = residual - z_q_l
+            if bool(active_l.any()):
+                commit_sum = commit_sum + (commit_l * active_f).sum() / active_f.sum()
+                active_layer_count += 1
+            all_indices.append(idx_l)
+        commit_loss = commit_sum / max(1, active_layer_count)
+        indices = torch.stack(all_indices, dim=-1).reshape(*z.shape[:-1], self.num_quantizers).unsqueeze(0)
+        return z_q_sum.reshape_as(z), indices, commit_loss
+
+    def decode_from_indices(self, indices: torch.Tensor, num_active_layers=None) -> torch.Tensor:
+        if indices.dim() == 3:
+            if indices.size(0) != 1:
+                raise ValueError(f"Expected group dim 1 for FactorizedResidualVQ, got {tuple(indices.shape)}")
+            idx_2d = indices[0]
+        elif indices.dim() == 2:
+            idx_2d = indices
+        else:
+            raise ValueError(f"Expected 2D or 3D indices, got {tuple(indices.shape)}")
+        l_in = int(idx_2d.size(-1))
+        n_use = l_in if num_active_layers is None else int(num_active_layers)
+        if not (1 <= n_use <= min(l_in, self.num_quantizers)):
+            raise ValueError(f"num_active_layers ({n_use}) out of range [1, {min(l_in, self.num_quantizers)}]")
+        out = self.layers[0].decode_indices(idx_2d[:, 0])
+        for l in range(1, n_use):
+            out = out + self.layers[l].decode_indices(idx_2d[:, l])
+        return out
+
+    def get_output_from_indices(self, indices: torch.Tensor) -> torch.Tensor:
+        return self.decode_from_indices(indices, num_active_layers=None)
+
+_HOT_TOK_RVQ_BUILDERS = {
+    "grouped": lambda m, args: GroupedResidualVQ(
+        dim=args.encoder_wout,
+        groups=m.vq_groups,
+        codebook_dim=m.codebook_dim,
+        num_quantizers=m.num_quantizers,
+        codebook_size=m.codebook_size,
+        sync_codebook=False,
+        threshold_ema_dead_code=0.05,
+        rotation_trick=False,
+        kmeans_init=True,
+        kmeans_iters=10,
+        decay=0.999,
+    ),
+    "factorized": lambda m, args: _HotFactorizedResidualVQ(
+        dim=args.encoder_wout,
+        num_quantizers=m.num_quantizers,
+        codebook_size=m.codebook_size,
+        codebook_dim=m.codebook_dim,
+        quantizer_dropout=m.quantizer_dropout,
+        threshold_ema_dead_code=0.05,
+        kmeans_init=True,
+        kmeans_iters=10,
+        decay=0.999,
+    ),
+}
+
 class _TokMidiVision(nn.Module):
     def __init__(self, args):
         super().__init__()
         self.args = args
         self.encoder = ResNetEncoder(args)
-        self.vq_groups = getattr(args, "vq_groups", 4)
-        self.num_quantizers = getattr(args, "encoder_layer", 2)
-        self.codebook_dim = args.encoder_wout // self.vq_groups
-        self.codebook_size = getattr(args, "codebook_size", 2048)
-        self.token_offset = getattr(args, "token_offset", RVQ_TOKEN_OFFSET)
-        self.pre_vq_norm = nn.LayerNorm(self.codebook_dim, elementwise_affine=False)
-        self.rvq = GroupedResidualVQ(
-            dim=args.encoder_wout,
-            groups=self.vq_groups,
-            codebook_dim=self.codebook_dim,
-            num_quantizers=self.num_quantizers,
-            codebook_size=self.codebook_size,
-            sync_codebook=False,
-            threshold_ema_dead_code=0.05,
-            rotation_trick=False,
-            kmeans_init=True,
-            kmeans_iters=10,
-            decay=0.999,
-        )
-        self.use_pre_vq_norm = getattr(args, "use_pre_vq_norm", True)
+        self.vq_type = str(getattr(args, "vq_type", "grouped") or "grouped").strip().lower()
+        self.vq_groups = int(getattr(args, "vq_groups", 4))
+        self.num_quantizers = int(getattr(args, "encoder_layer", getattr(args, "vq_layers", 2)))
+        if args.encoder_wout % self.vq_groups != 0:
+            raise ValueError(f"encoder_wout ({args.encoder_wout}) must be divisible by vq_groups ({self.vq_groups})")
+        self.pre_vq_norm_dim = args.encoder_wout // self.vq_groups
+        raw_cb_dim = getattr(args, "codebook_dim", None)
+        self.codebook_dim = self.pre_vq_norm_dim if raw_cb_dim is None else int(raw_cb_dim)
+        self.codebook_size = int(getattr(args, "codebook_size", 2048))
+        self.quantizer_dropout = float(getattr(args, "quantizer_dropout", 0.0) or 0.0)
+        self.token_offset = int(getattr(args, "token_offset", RVQ_TOKEN_OFFSET))
+        if self.vq_type == "factorized" and self.vq_groups != 1:
+            raise ValueError(f"vq_type='factorized' requires vq_groups == 1, got {self.vq_groups}")
+        builder = _HOT_TOK_RVQ_BUILDERS.get(self.vq_type)
+        if builder is None:
+            raise ValueError(f"Unsupported vq_type: {self.vq_type!r}")
+        self.pre_vq_norm = nn.LayerNorm(self.pre_vq_norm_dim, elementwise_affine=False)
+        self.rvq = builder(self, args)
+        self.use_pre_vq_norm = bool(getattr(args, "use_pre_vq_norm", True))
         self.decoder = ResNetDecoder(args)
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
@@ -530,13 +772,25 @@ class _TokMidiVision(nn.Module):
         z = self.encoder(x)
         if getattr(self, "use_pre_vq_norm", True):
             orig_shape = z.shape
-            z = self.pre_vq_norm(z.reshape(*orig_shape[:-1], self.vq_groups, self.codebook_dim)).reshape(orig_shape)
+            z = self.pre_vq_norm(z.reshape(*orig_shape[:-1], self.vq_groups, self.pre_vq_norm_dim)).reshape(orig_shape)
         _, tokens, _ = self.rvq(z)
         offset_base = getattr(self, "token_offset", RVQ_TOKEN_OFFSET) if include_offset else 0
         group_offsets = (
             torch.arange(self.vq_groups, device=tokens.device, dtype=tokens.dtype) * self.codebook_size + offset_base
         )
         return (tokens.movedim(0, -1) + group_offsets).flatten(-2)
+
+def _build_hot_tok_model(args):
+    vq_type = str(getattr(args, "vq_type", "grouped") or "grouped").strip().lower()
+    if vq_type == "factorized":
+        try:
+            import mortm.models.modules.vq  # noqa: F401
+            from mortm.models.modules.config import MORTM5Args as _RepoMORTM5Args
+            from mortm.models.mortm5 import MidiVision as _RepoMidiVision
+            return _RepoMidiVision(_RepoMORTM5Args(vars(args)), sync_codebook=False)
+        except Exception:
+            pass
+    return _TokMidiVision(args)
 
 
 class _RemoteWriterState:
@@ -795,7 +1049,7 @@ async def _tok_probe_models(request):
 
         if found_path:
             args = SimpleNamespace(**cfg_dict)
-            m = _TokMidiVision(args)
+            m = _build_hot_tok_model(args)
             raw_sd = torch.load(found_path, map_location="cpu", weights_only=False)
             m.load_state_dict(_clean_sd(raw_sd), strict=True)
             m.to(DEVICE).eval()
@@ -902,7 +1156,8 @@ def _encode_tokens_fast(m_key: str, model, x: torch.Tensor, static_bs: int) -> t
 
     if getattr(model, "use_pre_vq_norm", True):
         orig_shape = z.shape
-        z = model.pre_vq_norm(z.reshape(*orig_shape[:-1], model.vq_groups, model.codebook_dim)).reshape(orig_shape)
+        norm_dim = getattr(model, "pre_vq_norm_dim", orig_shape[-1] // model.vq_groups)
+        z = model.pre_vq_norm(z.reshape(*orig_shape[:-1], model.vq_groups, norm_dim)).reshape(orig_shape)
     _, tokens, _ = model.rvq(z)
     offset_base = getattr(model, "token_offset", RVQ_TOKEN_OFFSET)
     group_offsets = (
@@ -923,7 +1178,7 @@ async def _tok_upload_model(request):
     sd = _clean_sd(payload["state_dict"])
 
     args = SimpleNamespace(**cfg_dict)
-    m = _TokMidiVision(args)
+    m = _build_hot_tok_model(args)
     m.load_state_dict(sd, strict=False)
     m.to(DEVICE).eval()
 
