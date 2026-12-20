@@ -80,6 +80,10 @@ TOKENIZER_CONFIGS: Dict[str, Dict[str, str]] = {
         "config": "configs/models/mortm5/m5_factorized_g1l8_d128_k2048.json",
         "ckpt": "out/models/mortm5/m5_factorized_g1l8_d128_k2048/MORTM5.M5_Factorized_G1L8_D128_K2048_latest.pth",
     },
+    "m6_g1l16": {
+        "config": "configs/models/mortm5/m6_factorized_g1l16_d128_k2048.json",
+        "ckpt": "out/models/mortm5/m6_factorized_g1l16_d128_k2048/MORTM5.M6_Factorized_G1L16_D128_K2048_latest.pth",
+    },
 }
 
 DEFAULT_TOKENIZER_BY_GROUPS: Dict[int, str] = {

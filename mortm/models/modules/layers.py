@@ -18,6 +18,7 @@ import numpy as np
 from .attention import FlashSelfAttentionM, FlashCrossAttentionM, linear, flash_attn_varlen_kvpacked_func
 from .config import (
     DepthBottleneckSpec,
+    MidiVisionBackboneSpec,
     MORTMArgs,
     MORTM5Args,
     RVQ_TOKEN_OFFSET,
@@ -127,16 +128,18 @@ class ResNetUpBlock(nn.Module):
 class ResNetEncoder(nn.Module):
     def __init__(self, args: MORTM5Args):
         super().__init__()
-        self.track_size = args.track_size
-        self.input_channel = self.track_size * 2
-        self.first_channel = args.first_channel
-        self.max_channel = args.max_channel
-        self.mid_channel = max(self.first_channel, self.max_channel // 2)
-        self.bottle_channel = getattr(args, "bottle_channel", 128)
+        spec = MidiVisionBackboneSpec.from_args(args)
+        self.track_size = spec.track_size
+        self.input_channel = spec.io_channels
+        self.first_channel = spec.first_channel
+        self.max_channel = spec.max_channel
+        self.mid_channel = spec.mid_channel
+        self.bottle_channel = spec.bottle_channel
+        self.extra_bottle_blocks = spec.extra_bottle_blocks
 
         # 5段階の深層ConvNeXtエンコーダ (各解像度でダウンサンプリング + stride=1 の特徴抽出ブロックを配置)
         # (8, 128, 24) -> (64, 128, 24) -> (128, 64, 12) -> (256, 32, 12) -> (256, 16, 6) -> (128, 8, 3)
-        self.resnet = nn.Sequential(
+        stages = [
             # Stage 1: [B, 64, 128, 24] (フル解像度での半音・オンセット文脈抽出)
             ResNetBlock(self.input_channel, self.first_channel, stride=1),
             ResNetBlock(self.first_channel, self.first_channel, stride=1),
@@ -152,12 +155,17 @@ class ResNetEncoder(nn.Module):
             # Stage 5: [B, 128, 8, 3] (全結合層の肥大化を防ぎCNN側で非線形凝縮)
             ResNetBlock(self.max_channel, self.bottle_channel, stride=2),
             ResNetBlock(self.bottle_channel, self.bottle_channel, stride=1),
+        ]
+        # 追加の stride=1 ボトルネックブロック (extra_bottle_blocks=0 時は既存チェックポイントと完全一致)
+        stages.extend(
+            ResNetBlock(self.bottle_channel, self.bottle_channel, stride=1)
+            for _ in range(self.extra_bottle_blocks)
         )
+        self.resnet = nn.Sequential(*stages)
 
-        self.init_h = 8
-        self.init_w = 3
-        flatten_dim = self.bottle_channel * self.init_h * self.init_w
-        self.w_out = nn.Linear(flatten_dim, args.encoder_wout)
+        self.init_h = spec.init_h
+        self.init_w = spec.init_w
+        self.w_out = nn.Linear(spec.flatten_dim, spec.encoder_wout)
     
     def forward(self, x: Tensor) -> Tensor:
         if x.dim() == 5:  # Shape: [Batch, Sequence, Track * 2, height, width]
@@ -186,23 +194,29 @@ class ResNetDecoder(nn.Module):
     """
     def __init__(self, args: MORTM5Args):
         super().__init__()
-        self.track_size = args.track_size
-        self.output_channel = self.track_size * 2
-        self.max_channel = args.max_channel
-        self.first_channel = args.first_channel
-        self.mid_channel = max(self.first_channel, self.max_channel // 2)
-        self.bottle_channel = getattr(args, "bottle_channel", 128)
-        self.roll_h = args.roll_h
-        self.roll_w = args.roll_w
+        spec = MidiVisionBackboneSpec.from_args(args)
+        self.track_size = spec.track_size
+        self.output_channel = spec.io_channels
+        self.max_channel = spec.max_channel
+        self.first_channel = spec.first_channel
+        self.mid_channel = spec.mid_channel
+        self.bottle_channel = spec.bottle_channel
+        self.extra_bottle_blocks = spec.extra_bottle_blocks
+        self.roll_h = spec.roll_h
+        self.roll_w = spec.roll_w
 
-        # 1. 特徴マップ形状への復元プロジェクション (512 -> 128 * 8 * 3 = 3072)
-        self.init_h = 8
-        self.init_w = 3
-        flatten_dim = self.bottle_channel * self.init_h * self.init_w
-        self.w_in = nn.Linear(args.encoder_wout, flatten_dim)
+        # 1. 特徴マップ形状への復元プロジェクション (encoder_wout -> 128 * 8 * 3 = 3072)
+        self.init_h = spec.init_h
+        self.init_w = spec.init_w
+        self.w_in = nn.Linear(spec.encoder_wout, spec.flatten_dim)
 
         # 2. エンコーダと完全に対称な深層デコーダ
-        self.decoder = nn.Sequential(
+        stages = [
+            # 追加の stride=1 ボトルネックブロック (extra_bottle_blocks=0 時は既存チェックポイントと完全一致)
+            *(
+                ResNetBlock(self.bottle_channel, self.bottle_channel, stride=1)
+                for _ in range(self.extra_bottle_blocks)
+            ),
             # UpStage 1: (8, 3) -> (16, 6), 128ch -> 256ch
             ResNetUpBlock(self.bottle_channel, self.max_channel, scale_factor=2),
             ResNetBlock(self.max_channel, self.max_channel, stride=1),
@@ -218,7 +232,8 @@ class ResNetDecoder(nn.Module):
             # Output Head: (128, 24), 64ch -> 8ch (logits)
             ResNetBlock(self.first_channel, self.first_channel, stride=1),
             nn.Conv2d(self.first_channel, self.output_channel, kernel_size=1),
-        )
+        ]
+        self.decoder = nn.Sequential(*stages)
 
     def forward(self, x: Tensor) -> Tensor:
         # 3次元の場合: 入力 [Batch, Sequence, Dim] -> 出力 [Batch, Sequence, Track*2, 128, 24]

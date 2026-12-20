@@ -127,6 +127,18 @@ DEFAULT_MODELS = {
             "MORTM5.m5_g1l8_tokenizer_cached.pth",
         ],
     },
+    "m6_g1l16": {
+        "config": "configs/models/mortm5/m6_factorized_g1l16_d128_k2048.json",
+        "ckpt": _resolve_existing_path([
+            "out/models/mortm5/m6_factorized_g1l16_d128_k2048/MORTM5.M6_Factorized_G1L16_D128_K2048_latest.pth",
+            "out/models/mortm5/M6/MORTM5.M6_Factorized_G1L16_D128_K2048_latest.pth",
+        ]),
+        "drive_ckpt_names": [
+            "MORTM5.M6_Factorized_G1L16_D128_K2048_latest.pth",
+            "MORTM5.M6_Factorized_G1L16_D128_K2048.checkpoint.pt",
+            "MORTM5.m6_g1l16_tokenizer_cached.pth",
+        ],
+    },
 }
 
 DEFAULT_SPLITS = {
@@ -498,8 +510,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from starlette.responses import JSONResponse
 
-if "ResNetEncoder" not in globals() or "ResNetDecoder" not in globals():
-    from mortm.models.modules.layers import ResNetEncoder, ResNetDecoder
+if "ResNetEncoder" not in globals() or "ResNetDecoder" not in globals() or "ResNetBlock" not in globals():
+    from mortm.models.modules.layers import ResNetBlock, ResNetEncoder, ResNetDecoder
 if "GroupedResidualVQ" not in globals():
     from vector_quantize_pytorch import GroupedResidualVQ
 
@@ -738,11 +750,37 @@ _HOT_TOK_RVQ_BUILDERS = {
     ),
 }
 
+def _build_hot_encoder(args):
+    enc = ResNetEncoder(args)
+    extra = int(getattr(args, "extra_bottle_blocks", 0) or 0)
+    if extra > 0 and len(enc.resnet) == 10:
+        bottle_ch = int(getattr(args, "bottle_channel", 128))
+        enc.resnet = nn.Sequential(
+            *list(enc.resnet.children()),
+            *(ResNetBlock(bottle_ch, bottle_ch, stride=1) for _ in range(extra)),
+        )
+        enc.extra_bottle_blocks = extra
+    return enc
+
+
+def _build_hot_decoder(args):
+    dec = ResNetDecoder(args)
+    extra = int(getattr(args, "extra_bottle_blocks", 0) or 0)
+    if extra > 0 and len(dec.decoder) == 10:
+        bottle_ch = int(getattr(args, "bottle_channel", 128))
+        dec.decoder = nn.Sequential(
+            *(ResNetBlock(bottle_ch, bottle_ch, stride=1) for _ in range(extra)),
+            *list(dec.decoder.children()),
+        )
+        dec.extra_bottle_blocks = extra
+    return dec
+
+
 class _TokMidiVision(nn.Module):
     def __init__(self, args):
         super().__init__()
         self.args = args
-        self.encoder = ResNetEncoder(args)
+        self.encoder = _build_hot_encoder(args)
         self.vq_type = str(getattr(args, "vq_type", "grouped") or "grouped").strip().lower()
         self.vq_groups = int(getattr(args, "vq_groups", 4))
         self.num_quantizers = int(getattr(args, "encoder_layer", getattr(args, "vq_layers", 2)))
@@ -762,7 +800,7 @@ class _TokMidiVision(nn.Module):
         self.pre_vq_norm = nn.LayerNorm(self.pre_vq_norm_dim, elementwise_affine=False)
         self.rvq = builder(self, args)
         self.use_pre_vq_norm = bool(getattr(args, "use_pre_vq_norm", True))
-        self.decoder = ResNetDecoder(args)
+        self.decoder = _build_hot_decoder(args)
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
         if any(k.startswith("vq.") for k in state_dict.keys()):

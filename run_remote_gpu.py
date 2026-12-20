@@ -36,8 +36,8 @@ import contextlib, os, shutil, threading
 import torch.nn.functional as F
 from starlette.responses import JSONResponse, Response
 
-if "ResNetEncoder" not in globals() or "ResNetDecoder" not in globals():
-    from mortm.models.modules.layers import ResNetEncoder, ResNetDecoder
+if "ResNetEncoder" not in globals() or "ResNetDecoder" not in globals() or "ResNetBlock" not in globals():
+    from mortm.models.modules.layers import ResNetBlock, ResNetEncoder, ResNetDecoder
 if "GroupedResidualVQ" not in globals():
     from vector_quantize_pytorch import GroupedResidualVQ
 
@@ -295,10 +295,36 @@ _HOT_WORKER_RVQ_BUILDERS = {
 }
 
 
+def _build_hot_encoder(args):
+    enc = ResNetEncoder(args)
+    extra = int(getattr(args, "extra_bottle_blocks", 0) or 0)
+    if extra > 0 and len(enc.resnet) == 10:
+        bottle_ch = int(getattr(args, "bottle_channel", 128))
+        enc.resnet = nn.Sequential(
+            *list(enc.resnet.children()),
+            *(ResNetBlock(bottle_ch, bottle_ch, stride=1) for _ in range(extra)),
+        )
+        enc.extra_bottle_blocks = extra
+    return enc
+
+
+def _build_hot_decoder(args):
+    dec = ResNetDecoder(args)
+    extra = int(getattr(args, "extra_bottle_blocks", 0) or 0)
+    if extra > 0 and len(dec.decoder) == 10:
+        bottle_ch = int(getattr(args, "bottle_channel", 128))
+        dec.decoder = nn.Sequential(
+            *(ResNetBlock(bottle_ch, bottle_ch, stride=1) for _ in range(extra)),
+            *list(dec.decoder.children()),
+        )
+        dec.extra_bottle_blocks = extra
+    return dec
+
+
 class MidiVision(nn.Module):
     def __init__(self, args):
         super().__init__()
-        self.encoder = ResNetEncoder(args)
+        self.encoder = _build_hot_encoder(args)
         self.vq_type = str(getattr(args, "vq_type", "grouped") or "grouped").strip().lower()
         self.vq_groups = int(getattr(args, "vq_groups", 4))
         self.num_quantizers = int(getattr(args, "encoder_layer", getattr(args, "vq_layers", 2)))
@@ -317,7 +343,7 @@ class MidiVision(nn.Module):
             raise ValueError(f"Unsupported vq_type: {self.vq_type!r}")
         self.pre_vq_norm = nn.LayerNorm(self.pre_vq_norm_dim, elementwise_affine=False)
         self.rvq = builder(self, args)
-        self.decoder = ResNetDecoder(args)
+        self.decoder = _build_hot_decoder(args)
 
     def forward(self, x: torch.Tensor):
         z = self.encoder(x)

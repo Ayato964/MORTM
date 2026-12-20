@@ -19,6 +19,15 @@ def _parse_positive_int_config(value: Any, field_name: str) -> int:
     return int_val
 
 
+def _parse_non_negative_int_config(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise ValueError(f"{field_name} must be a non-negative int, got {value!r}.")
+    int_val = int(value)
+    if int_val < 0:
+        raise ValueError(f"{field_name} must be >= 0, got {int_val}.")
+    return int_val
+
+
 def _parse_unit_float_config(value: Any, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, numbers.Real):
         raise ValueError(f"{field_name} must be a finite float in [0.0, 1.0], got {value!r}.")
@@ -132,6 +141,73 @@ class MidiVisionVQSpec:
             codebook_size=codebook_size,
             quantizer_dropout=quantizer_dropout,
             use_pre_vq_norm=use_pre_vq_norm,
+        )
+
+
+@dataclass(frozen=True)
+class MidiVisionBackboneSpec:
+    """Immutable value object describing MidiVision ResNet encoder/decoder topology."""
+
+    track_size: int = 4
+    first_channel: int = 64
+    max_channel: int = 256
+    bottle_channel: int = 128
+    extra_bottle_blocks: int = 0
+    roll_h: int = 128
+    roll_w: int = 24
+    init_h: int = 8
+    init_w: int = 3
+    encoder_wout: int = 512
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "track_size", _parse_positive_int_config(self.track_size, "track_size"))
+        object.__setattr__(self, "first_channel", _parse_positive_int_config(self.first_channel, "first_channel"))
+        object.__setattr__(self, "max_channel", _parse_positive_int_config(self.max_channel, "max_channel"))
+        object.__setattr__(self, "bottle_channel", _parse_positive_int_config(self.bottle_channel, "bottle_channel"))
+        object.__setattr__(
+            self,
+            "extra_bottle_blocks",
+            _parse_non_negative_int_config(self.extra_bottle_blocks, "extra_bottle_blocks"),
+        )
+        object.__setattr__(self, "roll_h", _parse_positive_int_config(self.roll_h, "roll_h"))
+        object.__setattr__(self, "roll_w", _parse_positive_int_config(self.roll_w, "roll_w"))
+        object.__setattr__(self, "init_h", _parse_positive_int_config(self.init_h, "init_h"))
+        object.__setattr__(self, "init_w", _parse_positive_int_config(self.init_w, "init_w"))
+        object.__setattr__(self, "encoder_wout", _parse_positive_int_config(self.encoder_wout, "encoder_wout"))
+
+    @property
+    def io_channels(self) -> int:
+        return self.track_size * 2
+
+    @property
+    def mid_channel(self) -> int:
+        return max(self.first_channel, self.max_channel // 2)
+
+    @property
+    def flatten_dim(self) -> int:
+        return self.bottle_channel * self.init_h * self.init_w
+
+    @classmethod
+    def from_args(cls, args: Any) -> "MidiVisionBackboneSpec":
+        existing = getattr(args, "backbone_spec", None)
+        if isinstance(existing, cls):
+            return existing
+
+        def _get_or_default(name: str, default: Any) -> Any:
+            val = getattr(args, name, None)
+            return default if val is None else val
+
+        return cls(
+            track_size=_get_or_default("track_size", 4),
+            first_channel=_get_or_default("first_channel", 64),
+            max_channel=_get_or_default("max_channel", 256),
+            bottle_channel=_get_or_default("bottle_channel", 128),
+            extra_bottle_blocks=_get_or_default("extra_bottle_blocks", 0),
+            roll_h=_get_or_default("roll_h", 128),
+            roll_w=_get_or_default("roll_w", 24),
+            init_h=_get_or_default("init_h", 8),
+            init_w=_get_or_default("init_w", 3),
+            encoder_wout=_get_or_default("encoder_wout", 512),
         )
 
 
@@ -708,6 +784,12 @@ class MORTM5Args(MORTMArgs):
         self.first_channel = 64 if data.get("first_channel") is None else int(data["first_channel"])
         self.max_channel = 256 if data.get("max_channel") is None else int(data["max_channel"])
         self.bottle_channel = 128 if data.get("bottle_channel") is None else int(data["bottle_channel"])
+        raw_extra_bottle = data.get("extra_bottle_blocks")
+        self.extra_bottle_blocks: int = (
+            0
+            if raw_extra_bottle is None
+            else _parse_non_negative_int_config(raw_extra_bottle, "extra_bottle_blocks")
+        )
         self.encoder_wout = 512 if data.get("encoder_wout") is None else int(data["encoder_wout"])
         self.vq_groups = 4 if data.get("vq_groups") is None else int(data["vq_groups"])
         self.encoder_layer = 2 if data.get("encoder_layer") is None else int(data["encoder_layer"])
@@ -775,8 +857,10 @@ class MORTM5Args(MORTMArgs):
                 quantizer_dropout=self.quantizer_dropout,
                 use_pre_vq_norm=self.use_pre_vq_norm,
             )
+            self.backbone_spec: Optional[MidiVisionBackboneSpec] = MidiVisionBackboneSpec.from_args(self)
         else:
             self.vq_spec = None
+            self.backbone_spec = None
 
         self.separate_rvq_layers: bool = bool(data.get("separate_rvq_layers", False))
         self.depth_layers: int = int(data.get("depth_layers", 4))
@@ -882,6 +966,8 @@ class MORTM5Args(MORTMArgs):
             "bottle_channel": int(self.bottle_channel),
             "use_pre_vq_norm": bool(self.use_pre_vq_norm),
         })
+        if self.extra_bottle_blocks != 0 or "extra_bottle_blocks" in out:
+            out["extra_bottle_blocks"] = int(self.extra_bottle_blocks)
         default_codebook_dim = self.encoder_wout // self.vq_groups if self.vq_groups > 0 else 0
         if self.vq_type != "grouped" or "vq_type" in out:
             out["vq_type"] = str(self.vq_type)
