@@ -832,4 +832,139 @@ def test_depth_bottleneck_spec_validation_and_runtime_causality():
     assert qlayer.ffn.w1.weight.shape == (96, 32)
 
 
+def test_symic_chunk_g1l16_600m_d2_configs_and_e2e_training():
+    from mortm.models.modules.config import resolve_ablation_subdir
+    from mortm.train.config import TrainArgs
+    from run_mortm5_train import resolve_token_dir
+
+    cfg_path = "configs/models/mortm5/symic_main/symic_chunk_g1l16_600m_d2.json"
+    train_cfg_path = "configs/train/mortm5/symic_main_600m_2ep.json"
+
+    args_json = MORTM5Args(cfg_path)
+    args_preset = MORTM5Args("symic_chunk_g1l16_600m_d2")
+    assert args_json.to_dict() == args_preset.to_dict()
+    assert args_json.name == "MORTM5_SyMIc_Chunk_G1L16_600M_D2"
+    assert args_json.tokenizer_key == "m6_g1l16"
+    assert args_json.model_mode == "chunk"
+    assert args_json.vq_groups == 1
+    assert args_json.vq_layers == 16
+    assert args_json.encoder_layer == 16
+    assert args_json.step_unit_width == 16
+    assert args_json.depth_layers == 4
+    assert args_json.depth_dim_divisor == 2
+    assert args_json.depth_ffn_divisor == 2
+    assert resolve_ablation_subdir(model_name=args_json.name, ablation_id=cfg_path) == "symic_chunk_g1l16_600m_d2"
+    assert resolve_ablation_subdir("", "symic_chunk_g1l16_600m_d2") == "symic_chunk_g1l16_600m_d2"
+    assert resolve_token_dir(cfg_path, None) == os.path.join("out/mortm5_tokens", "m6_g1l16")
+
+    t_args = TrainArgs(train_cfg_path)
+    assert t_args.num_epochs == 2
+    assert t_args.batch_size == 64
+    assert t_args.accumulation_steps == 4
+    assert t_args.scheduler["type"] == "wsd"
+    assert t_args.scheduler["warmup_steps"] == 730
+    assert t_args.scheduler["total_steps"] == 29220
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tok_dir = os.path.join(tmpdir, "m6_g1l16")
+        save_dir = os.path.join(tmpdir, "ckpt")
+        os.makedirs(tok_dir, exist_ok=True)
+        os.makedirs(save_dir, exist_ok=True)
+
+        _write_synthetic_m4_split(tok_dir, "train", num_songs=4, chunks_per_song=12, vq_groups=1, vq_layers=16, codebook_size=64)
+        _write_synthetic_m4_split(tok_dir, "val", num_songs=2, chunks_per_song=12, vq_groups=1, vq_layers=16, codebook_size=64)
+
+        tiny_args = _make_tiny_chunk_args(
+            name="MORTM5_Tiny_Chunk_G1L16",
+            tokenizer_key="m6_g1l16",
+            vq_groups=1,
+            vq_layers=16,
+            encoder_layer=16,
+            depth_dim_divisor=2,
+            depth_ffn_divisor=2,
+            position_length=22,
+        )
+        tiny_model_cfg = os.path.join(tmpdir, "model.json")
+        with open(tiny_model_cfg, "w") as f:
+            json.dump(tiny_args.to_dict(), f)
+
+        tiny_train_cfg = os.path.join(tmpdir, "train.json")
+        with open(tiny_train_cfg, "w") as f:
+            json.dump(
+                {
+                    "optimizer": "muon",
+                    "lr_param": 1e-3,
+                    "weight_decay": 0.1,
+                    "big_batch_size": 4,
+                    "batch_size": 2,
+                    "accumulation_steps": 1,
+                    "num_epochs": 2,
+                    "is_save_training_progress": True,
+                    "val_total_tokens": 10000,
+                    "shuffle": False,
+                    "checkpoint_percents": [50, 100],
+                    "scheduler": {
+                        "type": "wsd",
+                        "warmup_steps": 1,
+                        "stable_ratio": 0.5,
+                        "min_lr_ratio": 0.1,
+                        "total_steps": 4,
+                        "auto_total_steps": True,
+                    },
+                },
+                f,
+            )
+
+        train_mortm5(
+            model_config=tiny_model_cfg,
+            train_config=tiny_train_cfg,
+            token_directory=tok_dir,
+            save_directory=save_dir,
+            version="test_g1l16_2ep",
+            progress=_CPUProgress(),
+            project_name="",
+            resume=False,
+        )
+
+        # Verify checkpoint was saved
+        sub_dir = os.path.join(save_dir, resolve_ablation_subdir(model_name=tiny_args.name, ablation_id=tiny_model_cfg))
+        saved_pths = [fn for fn in os.listdir(sub_dir) if fn.endswith(".pth")]
+        assert len(saved_pths) >= 1, f"Expected saved .pth in {sub_dir}, got {os.listdir(sub_dir)}"
+
+        # Load checkpoint, verify 16-layer loss stats (L0..L15) and generate()
+        model = build_mortm5_ablation_model(tiny_args, progress=_CPUProgress())
+        sd = torch.load(os.path.join(sub_dir, sorted(saved_pths)[-1]), map_location="cpu", weights_only=False)
+        if isinstance(sd, dict) and "model_state_dict" in sd:
+            sd = sd["model_state_dict"]
+        model.load_state_dict(sd, strict=True)
+        model.eval()
+
+        ds = MORTM5MemmapDataset.from_split_dir(tok_dir, "val", tiny_args)
+        sample = ds[0].unsqueeze(0)
+        inp = sample[:, :-16]
+        tgt = sample[:, 16:]
+        with torch.no_grad():
+            logits = model(inp, targets=tgt)
+            local_tgt = model.format_training_targets(tgt)
+            l_stats = model.compute_rvq_layer_loss_stats(
+                logits.reshape(-1, logits.size(-1)), local_tgt
+            )
+            assert l_stats is not None
+            loss_sums, tok_counts = l_stats
+            assert loss_sums.shape == (16,)
+            assert tok_counts.shape == (16,)
+            assert bool((tok_counts > 0).all().item())
+
+            gen_out = model.generate(
+                num_chunks=2,
+                slot_codes=ds.get_window_slot_codes(0),
+                batch_size=1,
+                temperature=1.0,
+                return_flat=False,
+            )
+            # 5 prefix + 2 chunks + 1 EOS = 8 steps, 16 tokens/step
+            assert gen_out.shape == (1, 8, 16)
+
+
+
 

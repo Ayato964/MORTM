@@ -1,0 +1,32 @@
+{
+  "optimizer": "muon",
+  "lr_param": 0.001,
+  "weight_decay": 0.1,
+  "momentum": 0.95,
+  "ns_steps": 5,
+  "adjust_lr_fn": "match_rms_adamw",
+  "adamw_betas": [0.9, 0.95],
+  "big_batch_size": 16384,
+  "batch_size": 64,
+  "accumulation_steps": 4,
+  "num_epochs": 2,
+  "is_save_training_progress": true,
+  "val_total_tokens": 250000000,
+  "train_dataset_split": 0.99,
+  "shuffle": true,
+  "checkpoint_percents": [
+    25,
+    50,
+    75,
+    100
+  ],
+  "scheduler": {
+    "type": "wsd",
+    "warmup_steps": 730,
+    "stable_ratio": 0.90,
+    "min_lr_ratio": 0.02,
+    "total_steps": 29220,
+    "auto_total_steps": true
+  },
+  "_note": "SyMIc-Chunk G1L16 600M D2 Iso-FLOPs 2-Epoch Run (Main 622.92M / Depth 37.76M / Total 719.01M, 16-bar split, batch_size=64 x accum=4 = 256 segments = 4,096 bars/step, 29,220 steps, 6.61e18 FLOPs = 1.03x REMI 160M 1ep): Muon (match_rms_adamw) + AdamW, wd=0.1, WSD Scheduler (730-step warmup + 90% stable at 1e-3 + cosine cooldown to 2e-5). pct50 = End of Epoch 1."
+}
