@@ -24,6 +24,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import torch
 torch.set_float32_matmul_precision('high')
+if torch.cuda.is_available():
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
 import torch.distributed as dist
 import torch._dynamo
 torch._dynamo.config.capture_scalar_outputs = True
@@ -59,7 +62,7 @@ from mortm.models.modules.layers import MoE, Gate
 from mortm.utils.pianoroll_convert import *
 from .epoch import EpochObserver
 from .config import AbstractTrainSet, TrainArgs
-from .muon import build_muon_optimizer
+from .muon import _can_use_fused_adamw, build_muon_optimizer
 from .tokenizer import Tokenizer
 from .utils.loss import MusicEntropyLoss, MaskedCrossEntropyLoss
 
@@ -706,6 +709,7 @@ class MORTM5TrainSet(AbstractTrainSet):
                 lr=lr,
                 betas=getattr(t_args, "adamw_betas", (0.9, 0.95)),
                 weight_decay=getattr(t_args, "weight_decay", 0.1),
+                fused=_can_use_fused_adamw([{"params": trainable_params}]),
             )
             if self.local_rank == 0:
                 n_train = sum(p.numel() for p in trainable_params)
@@ -835,7 +839,10 @@ class MORTM5TrainSet(AbstractTrainSet):
             )
         else:
             logits = model(x=input_ids, padding_mask=padding_mask, is_causal=True)
-        logits_flat = logits.reshape(-1, logits.size(-1)).to(device=self.device, dtype=torch.float32)
+        if logits.is_cuda and torch.is_autocast_enabled() and logits.dtype == torch.bfloat16:
+            logits_flat = logits.reshape(-1, logits.size(-1))
+        else:
+            logits_flat = logits.reshape(-1, logits.size(-1)).to(device=self.device, dtype=torch.float32)
         return logits_flat, target_flat
 
     def view_logs(self, epoch, sum_epoch, seq_count, all_pac, mini_seq_count, mini_seq_pac, loss, lr, verif_loss, tokens):
@@ -1202,6 +1209,7 @@ def get_inner_loader(
             batch_sampler=batch_sampler,
             collate_fn=collate_fn,
             num_workers=0,
+            pin_memory=torch.cuda.is_available(),
         )
         return loader, batch_sampler
 
@@ -1214,6 +1222,7 @@ def get_inner_loader(
         drop_last=effective_drop_last,
         num_workers=0,
         generator=generator,
+        pin_memory=torch.cuda.is_available(),
     )
     return loader, None
 
@@ -2013,6 +2022,8 @@ def self_turing(model_name, train_args: TrainArgs, save_directory, trainer: Abst
                     opt_in_outer = 0
                     accum_steps = max(1, int(train_args.accumulation_steps))
                     total_opt_in_outer = math.ceil(synced_len / accum_steps) if synced_len > 0 else 0
+                    accum_loss_gpu = torch.zeros((), device=device, dtype=torch.float32)
+                    accum_loss_count = 0
                     inner_skip_opt = (
                         resume_inner_step_idx
                         if (epoch == start_epoch and pack_idx == resume_outer_batch_idx)
@@ -2050,7 +2061,7 @@ def self_turing(model_name, train_args: TrainArgs, save_directory, trainer: Abst
                                     train_args.lr_param,
                                     *r_pack,
                                 )
-                            if not (torch.isnan(loss) or torch.isinf(loss)):
+                            if bool(torch.isfinite(loss).all().item()):
                                 scale_fix = float(accum_steps) / float(rem_accum)
                                 for p in model.parameters():
                                     if p.grad is not None:
@@ -2058,10 +2069,8 @@ def self_turing(model_name, train_args: TrainArgs, save_directory, trainer: Abst
                                 progress.step_optimizer(trainer.optimizer, trainer.model, rem_accum)
                                 if trainer.scheduler is not None:
                                     trainer.scheduler.step()
-                                if torch.cuda.is_available():
-                                    torch.cuda.empty_cache()
                             else:
-                                trainer.optimizer.zero_grad()
+                                trainer.optimizer.zero_grad(set_to_none=True)
                         else:
                             with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
                                 r_pack = trainer.epoch_fc(model, pack2, progress)
@@ -2072,6 +2081,9 @@ def self_turing(model_name, train_args: TrainArgs, save_directory, trainer: Abst
                                     train_args.lr_param,
                                     *r_pack,
                                 )
+
+                        accum_loss_gpu.add_(loss.detach().float())
+                        accum_loss_count += 1
 
                         if is_step_optimizer:
                             optimizer_step += 1
@@ -2091,28 +2103,33 @@ def self_turing(model_name, train_args: TrainArgs, save_directory, trainer: Abst
                                 next_resume_inner_idx,
                             )
 
-                        reduced_loss = reduce_tensor(loss, op=dist.ReduceOp.SUM) if _is_dist_ready() else loss.detach()
-                        avg_loss = (reduced_loss / world_size).item() if _is_dist_ready() else reduced_loss.item()
+                            if _is_dist_ready():
+                                reduced_loss = reduce_tensor(accum_loss_gpu, op=dist.ReduceOp.SUM)
+                                avg_loss = float(reduced_loss.item()) / max(1, accum_loss_count * world_size)
+                            else:
+                                avg_loss = float(accum_loss_gpu.item()) / max(1, accum_loss_count)
+                            accum_loss_gpu.zero_()
+                            accum_loss_count = 0
 
-                        epoch_loss.add(avg_loss)
+                            epoch_loss.add(avg_loss)
 
-                        current_tokens = trainer.get_synced_tokens()
-                        current_lr = scheduler.get_last_lr()[0] if scheduler is not None else train_args.lr_param
+                            current_tokens = trainer.get_synced_tokens()
+                            current_lr = scheduler.get_last_lr()[0] if scheduler is not None else train_args.lr_param
 
-                        trainer.view_logs(
-                            epoch,
-                            train_args.num_epochs,
-                            count,
-                            len(train_loader),
-                            mini_c,
-                            len(inner_loader),
-                            epoch_loss.get(),
-                            current_lr,
-                            verification_loss,
-                            current_tokens,
-                        )
+                            trainer.view_logs(
+                                epoch,
+                                train_args.num_epochs,
+                                count,
+                                len(train_loader),
+                                mini_c,
+                                len(inner_loader),
+                                epoch_loss.get(),
+                                current_lr,
+                                verification_loss,
+                                current_tokens,
+                            )
 
-                        del pack2, r_pack, loss, reduced_loss
+                        del pack2, r_pack, loss
                         if 0 < max_steps_limit <= optimizer_step:
                             stopped_early_by_max_steps = (next_resume_outer_idx < len(train_loader))
                             break

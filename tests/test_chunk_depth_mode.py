@@ -897,7 +897,7 @@ def test_symic_chunk_g1l16_600m_d2_configs_and_e2e_training():
                     "weight_decay": 0.1,
                     "big_batch_size": 4,
                     "batch_size": 2,
-                    "accumulation_steps": 1,
+                    "accumulation_steps": 2,
                     "num_epochs": 2,
                     "is_save_training_progress": True,
                     "val_total_tokens": 10000,
@@ -964,6 +964,45 @@ def test_symic_chunk_g1l16_600m_d2_configs_and_e2e_training():
             )
             # 5 prefix + 2 chunks + 1 EOS = 8 steps, 16 tokens/step
             assert gen_out.shape == (1, 8, 16)
+
+
+def test_depth_grad_checkpoint_tokens_resolution():
+    from mortm.models.modules.layers import DecodeChunkDepthHead
+
+    args_600m = MORTM5Args("configs/models/mortm5/symic_main/symic_chunk_g1l16_600m_d2.json")
+    # <= 24GB GPU keeps default 16384 checkpoint threshold
+    assert (
+        DecodeChunkDepthHead._resolve_depth_grad_checkpoint_tokens(
+            args_600m, q_d_model=768, depth_layers=4, total_vram_bytes=24 * (1024 ** 3)
+        )
+        == 16384
+    )
+    # >= 38GB GPU scales threshold by activation-memory parity factor ((1536*22)//(768*4)=11 -> 180224)
+    assert (
+        DecodeChunkDepthHead._resolve_depth_grad_checkpoint_tokens(
+            args_600m, q_d_model=768, depth_layers=4, total_vram_bytes=40 * (1024 ** 3)
+        )
+        == 180224
+    )
+    # Explicit grad_checkpoint_tokens overrides auto-scaling
+    args_custom = MORTM5Args("configs/models/mortm5/symic_main/symic_chunk_g1l16_600m_d2.json")
+    args_custom.grad_checkpoint_tokens = 8192
+    assert (
+        DecodeChunkDepthHead._resolve_depth_grad_checkpoint_tokens(
+            args_custom, q_d_model=768, depth_layers=4, total_vram_bytes=80 * (1024 ** 3)
+        )
+        == 8192
+    )
+    # Explicit depth_grad_checkpoint_tokens always wins
+    args_explicit = MORTM5Args("configs/models/mortm5/symic_main/symic_chunk_g1l16_600m_d2.json")
+    args_explicit.depth_grad_checkpoint_tokens = 0
+    assert (
+        DecodeChunkDepthHead._resolve_depth_grad_checkpoint_tokens(
+            args_explicit, q_d_model=768, depth_layers=4, total_vram_bytes=16 * (1024 ** 3)
+        )
+        == 0
+    )
+
 
 
 

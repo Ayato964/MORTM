@@ -472,3 +472,115 @@ def test_depth_transformer_qmortm_freeze_backbone_and_group_ar_generate():
     assert gen_out.shape == (2, 5 + 8 + 1, 4)
     assert int(gen_out[:, 5:-1, :].min().item()) >= model.token_offset
 
+
+@pytest.mark.parametrize(
+    "lengths,causal,n_heads,max_batch_heads",
+    [
+        ([16, 16, 16, 16, 16, 16, 16], True, 6, 16),     # uniform, forces 4 chunks (chunk_bsz=2)
+        ([16, 16, 16, 16, 16], False, 4, 8),             # uniform non-causal, forces 3 chunks
+        ([17, 5, 29, 1, 13, 9, 21], True, 6, 16),        # varlen causal, forces 4 chunks
+        ([12, 0, 9, 4, 15], True, 4, 8),                 # varlen with empty seq, chunked
+    ],
+)
+def test_sdpa_grid_limit_chunking_forward_and_backward_equivalence(
+    lengths: List[int],
+    causal: bool,
+    n_heads: int,
+    max_batch_heads: int,
+):
+    from mortm.models.modules.attention import SdpaGridLimitPolicy
+
+    with pytest.raises(ValueError):
+        SdpaGridLimitPolicy(max_batch_heads=0)
+    with pytest.raises(ValueError):
+        SdpaGridLimitPolicy(max_batch=0)
+
+    policy = SdpaGridLimitPolicy(max_batch_heads=max_batch_heads, max_batch=3)
+    assert policy.needs_chunking(len(lengths), n_heads) is True
+    assert policy.max_chunk_batch(n_heads) == max(1, min(3, max_batch_heads // n_heads))
+
+    torch.manual_seed(123)
+    strategy = BatchedSdpaVarlenQkvStrategy(grid_policy=policy)
+    cu = torch.tensor([0] + list(np.cumsum(lengths)), dtype=torch.int32)
+    total_tokens = int(cu[-1].item())
+    max_seqlen = max(lengths)
+    head_dim = 16
+
+    base_qkv = torch.randn(total_tokens, 3, n_heads, head_dim, dtype=torch.float32)
+    grad_out = torch.randn(total_tokens, n_heads, head_dim, dtype=torch.float32)
+
+    q_u, k_u, v_u = base_qkv.clone().detach().unbind(dim=1)
+    q_u = q_u.clone().requires_grad_(True)
+    k_u = k_u.clone().requires_grad_(True)
+    v_u = v_u.clone().requires_grad_(True)
+    out_fast = strategy.execute_unpacked(
+        q=q_u,
+        k=k_u,
+        v=v_u,
+        cu_seqlens=cu,
+        max_seqlen=max_seqlen,
+        dropout_p=0.0,
+        causal=causal,
+    )
+    (out_fast * grad_out).sum().backward()
+
+    qkv_ref = base_qkv.clone().detach().requires_grad_(True)
+    out_ref = _reference_per_sequence_varlen_sdpa(qkv_ref, cu, causal=causal)
+    (out_ref * grad_out).sum().backward()
+
+    assert torch.allclose(out_fast, out_ref, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(q_u.grad, qkv_ref.grad[:, 0], atol=1e-5, rtol=1e-5)
+    assert torch.allclose(k_u.grad, qkv_ref.grad[:, 1], atol=1e-5, rtol=1e-5)
+    assert torch.allclose(v_u.grad, qkv_ref.grad[:, 2], atol=1e-5, rtol=1e-5)
+
+
+def test_uniform_rope_and_flash_self_attention_unpacked_parity():
+    from mortm.models.modules.attention import (
+        apply_rotary_pos_emb,
+        apply_rotary_pos_emb_uniform,
+    )
+
+    torch.manual_seed(7)
+    bsz, seq_len, n_heads, head_dim = 5, 16, 4, 32
+    total_tokens = bsz * seq_len
+    rope = RotaryEmbedding(dim=head_dim, max_position_embeddings=seq_len, device=torch.device("cpu"))
+    q0 = torch.randn(total_tokens, n_heads, head_dim)
+    k0 = torch.randn(total_tokens, n_heads, head_dim)
+    cos, sin = rope(q0, seq_len=seq_len)
+
+    pos_ids = torch.arange(seq_len, dtype=torch.long).repeat(bsz)
+    q_ref, k_ref = apply_rotary_pos_emb(q0, k0, cos, sin, pos_ids)
+    q_uni, k_uni = apply_rotary_pos_emb_uniform(q0, k0, cos, sin, bsz, seq_len)
+    assert torch.allclose(q_uni, q_ref, atol=1e-6)
+    assert torch.allclose(k_uni, k_ref, atol=1e-6)
+
+    # Full FlashSelfAttentionM forward + backward smoke on uniform & varlen RoPE batches
+    args = MORTMArgs(
+        {
+            "d_model": 128,
+            "num_heads": 4,
+            "dim_feedforward": 256,
+            "dropout": 0.0,
+            "position_length": 32,
+            "use_rope": True,
+            "use_silu": True,
+            "use_bias": False,
+        }
+    )
+    attn = FlashSelfAttentionM(args).cpu().train()
+    x_uni = torch.randn(bsz * seq_len, 128, dtype=torch.bfloat16, requires_grad=True)
+    cu_uni = torch.arange(0, (bsz + 1) * seq_len, step=seq_len, dtype=torch.int32)
+    y_uni = attn(x_uni, is_causal=True, cu_seqlens=cu_uni, max_seqlen=seq_len, batch_size=bsz)
+    assert y_uni.shape == x_uni.shape
+    y_uni.float().pow(2).mean().backward()
+    assert x_uni.grad is not None and torch.isfinite(x_uni.grad).all()
+
+    lens = [17, 5, 11]
+    cu_var = torch.tensor([0] + list(np.cumsum(lens)), dtype=torch.int32)
+    x_var = torch.randn(sum(lens), 128, dtype=torch.bfloat16, requires_grad=True)
+    y_var = attn(x_var, is_causal=True, cu_seqlens=cu_var, max_seqlen=max(lens), batch_size=len(lens))
+    assert y_var.shape == x_var.shape
+    y_var.float().pow(2).mean().backward()
+    assert x_var.grad is not None and torch.isfinite(x_var.grad).all()
+
+

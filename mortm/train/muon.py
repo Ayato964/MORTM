@@ -94,6 +94,18 @@ class HybridMuonOptimizer(Optimizer):
             super().load_state_dict(state_dict)
 
 
+def _can_use_fused_adamw(param_groups: list[Dict[str, Any]]) -> bool:
+    if not torch.cuda.is_available() or not param_groups:
+        return False
+    found_any = False
+    for group in param_groups:
+        for p in group.get("params", ()):
+            found_any = True
+            if not p.is_cuda or not p.is_floating_point():
+                return False
+    return found_any
+
+
 def build_muon_optimizer(
     model: nn.Module,
     lr: float = 1e-3,
@@ -163,6 +175,7 @@ def build_muon_optimizer(
         betas=adamw_betas,
         eps=adamw_eps,
         weight_decay=weight_decay,
+        fused=_can_use_fused_adamw(adamw_groups),
     )
 
     if verbose:

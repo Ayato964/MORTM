@@ -2039,17 +2039,26 @@ class ChunkDepthTransformer(_BaseMORTM5Transformer):
             )
         out = pad_input(out, indices, batch, tgt_len)
 
-        with torch.autocast(device_type=out.device.type, enabled=False):
+        if self.training and out.is_cuda and torch.is_autocast_enabled():
             eff_step_embs = step_embs
             if eff_step_embs is None and targets is not None:
                 tgt_3d = targets
                 if tgt_3d.dim() == 2:
                     tgt_3d = tgt_3d.reshape(batch, tgt_len, P)
                 eff_step_embs = self._extract_shifted_chunk_embeddings(tgt_3d)
-            score = self.Wout(
-                out.to(self.Wout.weight.dtype),
-                step_embs=eff_step_embs,
-            ).float()
+            score = self.Wout(out, step_embs=eff_step_embs)
+        else:
+            with torch.autocast(device_type=out.device.type, enabled=False):
+                eff_step_embs = step_embs
+                if eff_step_embs is None and targets is not None:
+                    tgt_3d = targets
+                    if tgt_3d.dim() == 2:
+                        tgt_3d = tgt_3d.reshape(batch, tgt_len, P)
+                    eff_step_embs = self._extract_shifted_chunk_embeddings(tgt_3d)
+                score = self.Wout(
+                    out.to(self.Wout.weight.dtype),
+                    step_embs=eff_step_embs,
+                ).float()
         return score
 
     @torch.no_grad()

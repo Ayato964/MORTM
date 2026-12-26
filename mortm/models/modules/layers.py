@@ -422,6 +422,24 @@ class DecodeCodebookHead(nn.Module):
         q_args = deepcopy(args)
         q_args.layer_arc = "q"
         q_args.d_layer = int(getattr(args, "depth_layers", 4))
+        q_d_model = (
+            args.build_depth_sublayer_args().d_model
+            if hasattr(args, "build_depth_sublayer_args")
+            else DepthBottleneckSpec(
+                dim_divisor=getattr(args, "depth_dim_divisor", 4),
+                ffn_divisor=getattr(args, "depth_ffn_divisor", None),
+            ).resolve_dims(
+                d_model=args.d_model,
+                dim_feedforward=args.dim_feedforward,
+                num_heads=args.num_heads,
+                use_rope=bool(getattr(args, "use_rope", False)),
+            )[0]
+        )
+        q_args.grad_checkpoint_tokens = self._resolve_depth_grad_checkpoint_tokens(
+            args=args,
+            q_d_model=q_d_model,
+            depth_layers=q_args.d_layer,
+        )
         self.depth_decoder = MORTMDecoder(q_args)
         self.register_buffer("_legacy_untrained_depth", torch.tensor(False), persistent=False)
 
@@ -435,6 +453,35 @@ class DecodeCodebookHead(nn.Module):
             ])
             for _ in range(self.num_layer)
         ])
+
+    @staticmethod
+    def _resolve_depth_grad_checkpoint_tokens(
+        args: MORTM5Args,
+        q_d_model: int,
+        depth_layers: int,
+        total_vram_bytes: Optional[int] = None,
+    ) -> int:
+        explicit = getattr(args, "depth_grad_checkpoint_tokens", None)
+        if explicit is not None:
+            return int(explicit)
+        base_ckpt = int(getattr(args, "grad_checkpoint_tokens", 16384))
+        if base_ckpt != 16384:
+            return base_ckpt
+        if total_vram_bytes is None:
+            if torch.cuda.is_available():
+                vram_bytes = int(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory)
+            else:
+                vram_bytes = 0
+        else:
+            vram_bytes = int(total_vram_bytes)
+        if vram_bytes >= 38 * (1024 ** 3):
+            parity_scale = max(
+                1,
+                (int(args.d_model) * int(getattr(args, "d_layer", 1)))
+                // max(1, int(q_d_model) * max(1, int(depth_layers))),
+            )
+            return base_ckpt * parity_scale
+        return base_ckpt
 
     @property
     def weight(self) -> Tensor:
@@ -652,6 +699,24 @@ class DecodeChunkDepthHead(nn.Module):
         q_args = deepcopy(args)
         q_args.layer_arc = "q"
         q_args.d_layer = int(getattr(args, "depth_layers", 4))
+        q_d_model = (
+            args.build_depth_sublayer_args().d_model
+            if hasattr(args, "build_depth_sublayer_args")
+            else DepthBottleneckSpec(
+                dim_divisor=getattr(args, "depth_dim_divisor", 4),
+                ffn_divisor=getattr(args, "depth_ffn_divisor", None),
+            ).resolve_dims(
+                d_model=args.d_model,
+                dim_feedforward=args.dim_feedforward,
+                num_heads=args.num_heads,
+                use_rope=bool(getattr(args, "use_rope", False)),
+            )[0]
+        )
+        q_args.grad_checkpoint_tokens = self._resolve_depth_grad_checkpoint_tokens(
+            args=args,
+            q_d_model=q_d_model,
+            depth_layers=q_args.d_layer,
+        )
         self.depth_decoder = MORTMDecoder(q_args)
 
         if self.tokens_per_chunk > 1:
@@ -684,6 +749,35 @@ class DecodeChunkDepthHead(nn.Module):
             else (torch.arange(self.tokens_per_chunk, dtype=torch.long) % self.num_group)
         )
         self.register_buffer("_slot_head_indices", slot_head_idx, persistent=False)
+
+    @staticmethod
+    def _resolve_depth_grad_checkpoint_tokens(
+        args: MORTM5Args,
+        q_d_model: int,
+        depth_layers: int,
+        total_vram_bytes: Optional[int] = None,
+    ) -> int:
+        explicit = getattr(args, "depth_grad_checkpoint_tokens", None)
+        if explicit is not None:
+            return int(explicit)
+        base_ckpt = int(getattr(args, "grad_checkpoint_tokens", 16384))
+        if base_ckpt != 16384:
+            return base_ckpt
+        if total_vram_bytes is None:
+            if torch.cuda.is_available():
+                vram_bytes = int(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory)
+            else:
+                vram_bytes = 0
+        else:
+            vram_bytes = int(total_vram_bytes)
+        if vram_bytes >= 38 * (1024 ** 3):
+            parity_scale = max(
+                1,
+                (int(args.d_model) * int(getattr(args, "d_layer", 1)))
+                // max(1, int(q_d_model) * max(1, int(depth_layers))),
+            )
+            return base_ckpt * parity_scale
+        return base_ckpt
 
     @property
     def weight(self) -> Tensor:
@@ -735,9 +829,16 @@ class DecodeChunkDepthHead(nn.Module):
                             f"got {tuple(step_embs.shape)}."
                         )
                     raw_sub = step_embs[:, :, :p_idx, :].to(dtype=self.depth_in_weight.dtype)
-                    proj_sub = torch.einsum(
-                        "bspc,pdc->bspd", raw_sub, self.depth_in_weight[:p_idx]
-                    ).to(dtype=x.dtype)
+                    bs = batch_size * seq_len
+                    proj_sub = (
+                        torch.bmm(
+                            raw_sub.reshape(bs, p_idx, self.sub_dim).transpose(0, 1),
+                            self.depth_in_weight[:p_idx].transpose(1, 2),
+                        )
+                        .transpose(0, 1)
+                        .reshape(batch_size, seq_len, p_idx, self.d_model)
+                        .to(dtype=x.dtype)
+                    )
                 depth_seq_p = torch.cat([x.unsqueeze(2), x.unsqueeze(2) + proj_sub], dim=2) + step_bias
 
             num_depth_seqs = batch_size * seq_len
@@ -771,6 +872,13 @@ class DecodeChunkDepthHead(nn.Module):
             return out_p.squeeze(1) if squeeze_seq else out_p
 
         # Parallel teacher-forced path across all P = L * G intra-chunk positions
+        use_bf16 = x.is_cuda and torch.is_autocast_enabled()
+        proj_dtype = torch.bfloat16 if use_bf16 else (
+            self.depth_in_weight.dtype if self.depth_in_weight is not None else x.dtype
+        )
+        head_dtype = torch.bfloat16 if use_bf16 else self.weight.dtype
+        bs = batch_size * seq_len
+
         if P == 1 or step_embs is None or self.depth_in_weight is None:
             proj_shifted = x.new_zeros((batch_size, seq_len, max(0, P - 1), self.d_model))
         else:
@@ -787,16 +895,23 @@ class DecodeChunkDepthHead(nn.Module):
                     f"got {tuple(step_embs.shape)}."
                 )
             if step_embs.size(2) == P:
-                raw_shifted = step_embs[:, :, :-1, :].to(dtype=self.depth_in_weight.dtype)
+                raw_shifted = step_embs[:, :, :-1, :].to(dtype=proj_dtype)
             elif step_embs.size(2) == P - 1:
-                raw_shifted = step_embs.to(dtype=self.depth_in_weight.dtype)
+                raw_shifted = step_embs.to(dtype=proj_dtype)
             else:
                 raise ValueError(
                     f"step_embs position dim must be {P - 1} (or {P}), got {step_embs.size(2)}."
                 )
-            proj_shifted = torch.einsum(
-                "bspc,pdc->bspd", raw_shifted, self.depth_in_weight
-            ).to(dtype=x.dtype)
+            depth_in_w = self.depth_in_weight.to(dtype=proj_dtype)
+            proj_shifted = (
+                torch.bmm(
+                    raw_shifted.reshape(bs, P - 1, self.sub_dim).transpose(0, 1),
+                    depth_in_w.transpose(1, 2),
+                )
+                .transpose(0, 1)
+                .reshape(batch_size, seq_len, P - 1, self.d_model)
+                .to(dtype=x.dtype)
+            )
 
         x_base = x.unsqueeze(2).expand(batch_size, seq_len, P, self.d_model)
         step_bias_all = self.depth_step_emb.view(1, 1, P, self.d_model).to(dtype=x.dtype)
@@ -824,20 +939,25 @@ class DecodeChunkDepthHead(nn.Module):
                 is_save_cache=False,
             )
         depth_delta = depth_out.view(batch_size, seq_len, P, self.d_model) - depth_seq.to(dtype=depth_out.dtype)
-        x_depth = x_base.to(dtype=self.weight.dtype) + depth_delta.to(dtype=self.weight.dtype)
+        x_depth = x_base.to(dtype=head_dtype) + depth_delta.to(dtype=head_dtype)
 
         w_eff = (
             self.codebook_weight
             if self.separate_rvq_layers
             else self.codebook_weight[self._slot_head_indices]
-        )
+        ).to(dtype=head_dtype)
         b_eff = (
             self.codebook_bias
             if self.separate_rvq_layers
             else self.codebook_bias[self._slot_head_indices]
-        )
+        ).to(dtype=head_dtype)
         codebook_logits = (
-            torch.einsum("bspd,pkd->bspk", x_depth, w_eff)
+            torch.bmm(
+                x_depth.reshape(bs, P, self.d_model).transpose(0, 1),
+                w_eff.transpose(1, 2),
+            )
+            .transpose(0, 1)
+            .reshape(batch_size, seq_len, P, self.codebook_size)
             + b_eff.view(1, 1, P, self.codebook_size)
         )
         if self.special_decode is not None:
@@ -876,6 +996,35 @@ class DecodeOctupleHead(nn.Module):
         self.head_vocab_size = self.token_offset + self.max_attr_size
         use_bias = bool(getattr(args, "use_bias", False))
         self.proj = nn.Linear(self.d_model, self.total_vocab_size, bias=use_bias)
+
+    @staticmethod
+    def _resolve_depth_grad_checkpoint_tokens(
+        args: MORTM5Args,
+        q_d_model: int,
+        depth_layers: int,
+        total_vram_bytes: Optional[int] = None,
+    ) -> int:
+        explicit = getattr(args, "depth_grad_checkpoint_tokens", None)
+        if explicit is not None:
+            return int(explicit)
+        base_ckpt = int(getattr(args, "grad_checkpoint_tokens", 16384))
+        if base_ckpt != 16384:
+            return base_ckpt
+        if total_vram_bytes is None:
+            if torch.cuda.is_available():
+                vram_bytes = int(torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory)
+            else:
+                vram_bytes = 0
+        else:
+            vram_bytes = int(total_vram_bytes)
+        if vram_bytes >= 38 * (1024 ** 3):
+            parity_scale = max(
+                1,
+                (int(args.d_model) * int(getattr(args, "d_layer", 1)))
+                // max(1, int(q_d_model) * max(1, int(depth_layers))),
+            )
+            return base_ckpt * parity_scale
+        return base_ckpt
 
     @property
     def weight(self) -> Tensor:

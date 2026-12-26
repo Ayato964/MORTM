@@ -230,24 +230,25 @@ class AbstractTrainSet:
 
     def backward(self, accumulation_steps, is_step, progress, lr_param, *args):
         loss: Tensor = self.criterion(*args)
-        if torch.isnan(loss) or torch.isinf(loss):
-            print(f"\033[31m[Warning]\033[0m NaN or Inf loss detected: {loss.item() if loss.numel() == 1 else 'tensor'}. Skipping backward.")
+        check_finite = is_step or not loss.is_cuda
+        if check_finite and not bool(torch.isfinite(loss).all().item()):
+            print(
+                f"\033[31m[Warning]\033[0m NaN or Inf loss detected: "
+                f"{loss.item() if loss.numel() == 1 else 'tensor'}. Skipping backward."
+            )
             if is_step:
-                self.optimizer.zero_grad()
+                self.optimizer.zero_grad(set_to_none=True)
             return loss.detach()
 
-        return_loss = loss.clone()
-        loss = loss / accumulation_steps
-        loss.backward()
+        scaled_loss = loss / accumulation_steps
+        scaled_loss.backward()
 
         if is_step:
             progress.step_optimizer(self.optimizer, self.model, accumulation_steps)
             if self.scheduler is not None:
                 self.scheduler.step()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
 
-        return return_loss
+        return loss.detach()
 
     def get_eval_loss(self, *eval):
         return self.criterion(*eval)

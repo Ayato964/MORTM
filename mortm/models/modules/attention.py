@@ -176,6 +176,32 @@ def _build_alibi_bias(
     return bias.unsqueeze(0).to(dtype)
 
 
+@dataclass(frozen=True)
+class SdpaGridLimitPolicy:
+    """Immutable value object guarding CUDA 65,535 gridDim limits for batched SDPA/FlashAttention."""
+
+    max_batch_heads: int = 32768
+    max_batch: int = 32768
+
+    def __post_init__(self) -> None:
+        if int(self.max_batch_heads) <= 0:
+            raise ValueError(f"max_batch_heads must be > 0, got {self.max_batch_heads}")
+        if int(self.max_batch) <= 0:
+            raise ValueError(f"max_batch must be > 0, got {self.max_batch}")
+
+    def needs_chunking(self, batch_size: int, n_heads: int) -> bool:
+        b = max(0, int(batch_size))
+        h = max(1, int(n_heads))
+        return b > self.max_batch or (b * h) > self.max_batch_heads
+
+    def max_chunk_batch(self, n_heads: int) -> int:
+        h = max(1, int(n_heads))
+        return max(1, min(self.max_batch, self.max_batch_heads // h))
+
+
+_DEFAULT_SDPA_GRID_LIMIT_POLICY = SdpaGridLimitPolicy()
+
+
 class VarlenQkvAttentionStrategy(ABC):
     """Strategy interface for packed varlen QKV self-attention execution."""
 
@@ -194,13 +220,11 @@ class VarlenQkvAttentionStrategy(ABC):
         return_attn_probs: bool = False,
     ) -> Tensor: ...
 
-
-class CudaFlashVarlenQkvStrategy(VarlenQkvAttentionStrategy):
-    """Hardware-accelerated flash_attn CUDA C++ extension strategy."""
-
-    def execute(
+    def execute_unpacked(
         self,
-        qkv: Tensor,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
         cu_seqlens: Tensor,
         max_seqlen: int,
         dropout_p: float = 0.0,
@@ -211,8 +235,8 @@ class CudaFlashVarlenQkvStrategy(VarlenQkvAttentionStrategy):
         deterministic: bool = False,
         return_attn_probs: bool = False,
     ) -> Tensor:
-        return _cuda_flash_attn_varlen_qkvpacked_func(
-            qkv,
+        return self.execute(
+            torch.stack([q, k, v], dim=1),
             cu_seqlens=cu_seqlens,
             max_seqlen=max_seqlen,
             dropout_p=dropout_p,
@@ -225,10 +249,11 @@ class CudaFlashVarlenQkvStrategy(VarlenQkvAttentionStrategy):
         )
 
 
-class BatchedSdpaVarlenQkvStrategy(VarlenQkvAttentionStrategy):
-    """Zero-sync batched PyTorch 2.x SDPA (FlashAttention-2 / CuDNN) strategy."""
+class CudaFlashVarlenQkvStrategy(VarlenQkvAttentionStrategy):
+    """Hardware-accelerated flash_attn CUDA C++ extension strategy."""
 
-    _MAX_DENSE_EXPANSION_RATIO: int = 4
+    def __init__(self, grid_policy: SdpaGridLimitPolicy = _DEFAULT_SDPA_GRID_LIMIT_POLICY):
+        self.grid_policy = grid_policy
 
     def execute(
         self,
@@ -245,31 +270,178 @@ class BatchedSdpaVarlenQkvStrategy(VarlenQkvAttentionStrategy):
     ) -> Tensor:
         total_tokens = int(qkv.size(0))
         s_max = int(max_seqlen) if max_seqlen is not None else 0
+        n_heads = int(qkv.size(2))
         layout = PackedVarlenLayout(cu_seqlens=cu_seqlens, max_seqlen=s_max, total_tokens=total_tokens)
-        n_heads, head_dim = int(qkv.size(2)), int(qkv.size(3))
 
-        if total_tokens == 0 or s_max == 0 or layout.batch_size == 0:
-            return torch.empty((0, n_heads, head_dim), device=qkv.device, dtype=qkv.dtype)
+        if not self.grid_policy.needs_chunking(layout.batch_size, n_heads):
+            return _cuda_flash_attn_varlen_qkvpacked_func(
+                qkv,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_seqlen,
+                dropout_p=dropout_p,
+                softmax_scale=softmax_scale,
+                causal=causal,
+                window_size=window_size,
+                alibi_slopes=alibi_slopes,
+                deterministic=deterministic,
+                return_attn_probs=return_attn_probs,
+            )
 
-        # Fast Path 1: Uniform sequence lengths (zero padding, zero scatter/gather, 1 fused SDPA kernel)
-        if layout.is_uniform and window_size == (-1, -1):
-            bsz = layout.batch_size
-            q, k, v = qkv.view(bsz, s_max, 3, n_heads, head_dim).unbind(dim=2)
-            q_t = q.transpose(1, 2)
-            k_t = k.transpose(1, 2)
-            v_t = v.transpose(1, 2)
-            if alibi_slopes is not None:
-                attn_mask = _build_alibi_bias(s_max, s_max, alibi_slopes, causal, qkv.device, qkv.dtype)
-                out = torch.nn.functional.scaled_dot_product_attention(
+        chunk_bsz = self.grid_policy.max_chunk_batch(n_heads)
+        bsz = layout.batch_size
+        chunks: list[Tensor] = []
+        if layout.is_uniform:
+            for b0 in range(0, bsz, chunk_bsz):
+                b1 = min(bsz, b0 + chunk_bsz)
+                cur_b = b1 - b0
+                qkv_c = qkv[b0 * s_max : b1 * s_max]
+                cu_c = torch.arange(
+                    0,
+                    (cur_b + 1) * s_max,
+                    step=s_max,
+                    device=qkv.device,
+                    dtype=cu_seqlens.dtype,
+                )
+                chunks.append(
+                    _cuda_flash_attn_varlen_qkvpacked_func(
+                        qkv_c,
+                        cu_seqlens=cu_c,
+                        max_seqlen=s_max,
+                        dropout_p=dropout_p,
+                        softmax_scale=softmax_scale,
+                        causal=causal,
+                        window_size=window_size,
+                        alibi_slopes=alibi_slopes,
+                        deterministic=deterministic,
+                        return_attn_probs=return_attn_probs,
+                    )
+                )
+        else:
+            cu_list = cu_seqlens.detach().cpu().tolist()
+            for b0 in range(0, bsz, chunk_bsz):
+                b1 = min(bsz, b0 + chunk_bsz)
+                start_tok = int(cu_list[b0])
+                end_tok = int(cu_list[b1])
+                if end_tok <= start_tok:
+                    continue
+                cu_c = cu_seqlens[b0 : b1 + 1] - start_tok
+                chunks.append(
+                    _cuda_flash_attn_varlen_qkvpacked_func(
+                        qkv[start_tok:end_tok],
+                        cu_seqlens=cu_c,
+                        max_seqlen=s_max,
+                        dropout_p=dropout_p,
+                        softmax_scale=softmax_scale,
+                        causal=causal,
+                        window_size=window_size,
+                        alibi_slopes=alibi_slopes,
+                        deterministic=deterministic,
+                        return_attn_probs=return_attn_probs,
+                    )
+                )
+        if not chunks:
+            return torch.empty((0, n_heads, qkv.size(3)), device=qkv.device, dtype=qkv.dtype)
+        return torch.cat(chunks, dim=0)
+
+
+class BatchedSdpaVarlenQkvStrategy(VarlenQkvAttentionStrategy):
+    """Zero-sync batched PyTorch 2.x SDPA (FlashAttention-2 / CuDNN) strategy."""
+
+    _MAX_DENSE_EXPANSION_RATIO: int = 4
+
+    def __init__(self, grid_policy: SdpaGridLimitPolicy = _DEFAULT_SDPA_GRID_LIMIT_POLICY):
+        self.grid_policy = grid_policy
+
+    def _run_sdpa_chunked(
+        self,
+        q_t: Tensor,
+        k_t: Tensor,
+        v_t: Tensor,
+        attn_mask: Optional[Tensor],
+        dropout_p: float,
+        is_causal: bool,
+        softmax_scale: Optional[float],
+    ) -> Tensor:
+        bsz, n_heads = int(q_t.size(0)), int(q_t.size(1))
+        if not self.grid_policy.needs_chunking(bsz, n_heads):
+            if attn_mask is not None:
+                return torch.nn.functional.scaled_dot_product_attention(
                     q_t, k_t, v_t, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=False, scale=softmax_scale
                 )
+            return torch.nn.functional.scaled_dot_product_attention(
+                q_t, k_t, v_t, dropout_p=dropout_p, is_causal=is_causal, scale=softmax_scale
+            )
+
+        chunk_bsz = self.grid_policy.max_chunk_batch(n_heads)
+        outs: list[Tensor] = []
+        for b0 in range(0, bsz, chunk_bsz):
+            b1 = min(bsz, b0 + chunk_bsz)
+            if attn_mask is not None:
+                outs.append(
+                    torch.nn.functional.scaled_dot_product_attention(
+                        q_t[b0:b1],
+                        k_t[b0:b1],
+                        v_t[b0:b1],
+                        attn_mask=attn_mask,
+                        dropout_p=dropout_p,
+                        is_causal=False,
+                        scale=softmax_scale,
+                    )
+                )
             else:
-                out = torch.nn.functional.scaled_dot_product_attention(
-                    q_t, k_t, v_t, dropout_p=dropout_p, is_causal=causal, scale=softmax_scale
+                outs.append(
+                    torch.nn.functional.scaled_dot_product_attention(
+                        q_t[b0:b1],
+                        k_t[b0:b1],
+                        v_t[b0:b1],
+                        dropout_p=dropout_p,
+                        is_causal=is_causal,
+                        scale=softmax_scale,
+                    )
+                )
+        return torch.cat(outs, dim=0)
+
+    def execute_unpacked(
+        self,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        cu_seqlens: Tensor,
+        max_seqlen: int,
+        dropout_p: float = 0.0,
+        softmax_scale: Optional[float] = None,
+        causal: bool = False,
+        window_size: Tuple[int, int] = (-1, -1),
+        alibi_slopes: Optional[Tensor] = None,
+        deterministic: bool = False,
+        return_attn_probs: bool = False,
+    ) -> Tensor:
+        total_tokens = int(q.size(0))
+        s_max = int(max_seqlen) if max_seqlen is not None else 0
+        layout = PackedVarlenLayout(cu_seqlens=cu_seqlens, max_seqlen=s_max, total_tokens=total_tokens)
+        n_heads, head_dim = int(q.size(1)), int(q.size(2))
+
+        if total_tokens == 0 or s_max == 0 or layout.batch_size == 0:
+            return torch.empty((0, n_heads, head_dim), device=q.device, dtype=q.dtype)
+
+        # Fast Path 1: Uniform sequence lengths (zero padding, zero scatter/gather, fused SDPA kernel(s))
+        if layout.is_uniform and window_size == (-1, -1):
+            bsz = layout.batch_size
+            q_t = q.view(bsz, s_max, n_heads, head_dim).transpose(1, 2)
+            k_t = k.view(bsz, s_max, n_heads, head_dim).transpose(1, 2)
+            v_t = v.view(bsz, s_max, n_heads, head_dim).transpose(1, 2)
+            if alibi_slopes is not None:
+                attn_mask = _build_alibi_bias(s_max, s_max, alibi_slopes, causal, q.device, q.dtype)
+                out = self._run_sdpa_chunked(
+                    q_t, k_t, v_t, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=False, softmax_scale=softmax_scale
+                )
+            else:
+                out = self._run_sdpa_chunked(
+                    q_t, k_t, v_t, attn_mask=None, dropout_p=dropout_p, is_causal=causal, softmax_scale=softmax_scale
                 )
             return out.transpose(1, 2).reshape(total_tokens, n_heads, head_dim)
 
-        # Fast Path 2: Variable-length causal batch without ALiBi (right-padded causal invariance -> 1 fused SDPA kernel)
+        # Fast Path 2: Variable-length causal batch without ALiBi (right-padded causal invariance -> fused SDPA kernel(s))
         bsz = layout.batch_size
         dense_tokens = bsz * s_max
         if (
@@ -278,16 +450,18 @@ class BatchedSdpaVarlenQkvStrategy(VarlenQkvAttentionStrategy):
             and window_size == (-1, -1)
             and dense_tokens <= max(total_tokens * self._MAX_DENSE_EXPANSION_RATIO, 8192)
         ):
-            flat_idx = layout.flat_padded_indices(qkv.device)
-            padded_qkv = qkv.new_zeros((dense_tokens, 3, n_heads, head_dim)).index_put((flat_idx,), qkv)
-            q, k, v = padded_qkv.view(bsz, s_max, 3, n_heads, head_dim).unbind(dim=2)
-            out = torch.nn.functional.scaled_dot_product_attention(
-                q.transpose(1, 2),
-                k.transpose(1, 2),
-                v.transpose(1, 2),
+            flat_idx = layout.flat_padded_indices(q.device)
+            padded_q = q.new_zeros((dense_tokens, n_heads, head_dim)).index_put((flat_idx,), q)
+            padded_k = k.new_zeros((dense_tokens, n_heads, head_dim)).index_put((flat_idx,), k)
+            padded_v = v.new_zeros((dense_tokens, n_heads, head_dim)).index_put((flat_idx,), v)
+            out = self._run_sdpa_chunked(
+                padded_q.view(bsz, s_max, n_heads, head_dim).transpose(1, 2),
+                padded_k.view(bsz, s_max, n_heads, head_dim).transpose(1, 2),
+                padded_v.view(bsz, s_max, n_heads, head_dim).transpose(1, 2),
+                attn_mask=None,
                 dropout_p=dropout_p,
                 is_causal=True,
-                scale=softmax_scale,
+                softmax_scale=softmax_scale,
             )
             return out.transpose(1, 2).reshape(dense_tokens, n_heads, head_dim)[flat_idx]
 
@@ -298,13 +472,12 @@ class BatchedSdpaVarlenQkvStrategy(VarlenQkvAttentionStrategy):
             s, e = int(cu[i]), int(cu[i + 1])
             if e <= s:
                 continue
-            q_i, k_i, v_i = qkv[s:e].unbind(dim=1)
-            q_i = q_i.permute(1, 0, 2).unsqueeze(0)
-            k_i = k_i.permute(1, 0, 2).unsqueeze(0)
-            v_i = v_i.permute(1, 0, 2).unsqueeze(0)
+            q_i = q[s:e].permute(1, 0, 2).unsqueeze(0)
+            k_i = k[s:e].permute(1, 0, 2).unsqueeze(0)
+            v_i = v[s:e].permute(1, 0, 2).unsqueeze(0)
             seq_l = e - s
             if alibi_slopes is not None:
-                attn_mask = _build_alibi_bias(seq_l, seq_l, alibi_slopes, causal, qkv.device, qkv.dtype)
+                attn_mask = _build_alibi_bias(seq_l, seq_l, alibi_slopes, causal, q.device, q.dtype)
                 o_i = torch.nn.functional.scaled_dot_product_attention(
                     q_i, k_i, v_i, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=False, scale=softmax_scale
                 )
@@ -314,12 +487,76 @@ class BatchedSdpaVarlenQkvStrategy(VarlenQkvAttentionStrategy):
                 )
             outs.append(o_i.squeeze(0).permute(1, 0, 2))
         if not outs:
-            return torch.empty((0, n_heads, head_dim), device=qkv.device, dtype=qkv.dtype)
+            return torch.empty((0, n_heads, head_dim), device=q.device, dtype=q.dtype)
         return torch.cat(outs, dim=0)
+
+    def execute(
+        self,
+        qkv: Tensor,
+        cu_seqlens: Tensor,
+        max_seqlen: int,
+        dropout_p: float = 0.0,
+        softmax_scale: Optional[float] = None,
+        causal: bool = False,
+        window_size: Tuple[int, int] = (-1, -1),
+        alibi_slopes: Optional[Tensor] = None,
+        deterministic: bool = False,
+        return_attn_probs: bool = False,
+    ) -> Tensor:
+        q, k, v = qkv.unbind(dim=1)
+        return self.execute_unpacked(
+            q=q,
+            k=k,
+            v=v,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            dropout_p=dropout_p,
+            softmax_scale=softmax_scale,
+            causal=causal,
+            window_size=window_size,
+            alibi_slopes=alibi_slopes,
+            deterministic=deterministic,
+            return_attn_probs=return_attn_probs,
+        )
 
 
 _CUDA_FLASH_VARLEN_QKV_STRATEGY = CudaFlashVarlenQkvStrategy()
 _BATCHED_SDPA_VARLEN_QKV_STRATEGY = BatchedSdpaVarlenQkvStrategy()
+
+
+def flash_attn_varlen_qkv_unpacked_func(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    dropout_p: float = 0.0,
+    softmax_scale: Optional[float] = None,
+    causal: bool = False,
+    window_size: Tuple[int, int] = (-1, -1),
+    alibi_slopes: Optional[Tensor] = None,
+    deterministic: bool = False,
+    return_attn_probs: bool = False,
+    cu_seqlens: Optional[Tensor] = None,
+    max_seqlen: Optional[int] = None,
+) -> Tensor:
+    strategy: VarlenQkvAttentionStrategy = (
+        _CUDA_FLASH_VARLEN_QKV_STRATEGY
+        if (_HAS_FLASH_ATTN and q.is_cuda)
+        else _BATCHED_SDPA_VARLEN_QKV_STRATEGY
+    )
+    return strategy.execute_unpacked(
+        q=q,
+        k=k,
+        v=v,
+        cu_seqlens=cu_seqlens,
+        max_seqlen=int(max_seqlen) if max_seqlen is not None else 0,
+        dropout_p=dropout_p,
+        softmax_scale=softmax_scale,
+        causal=causal,
+        window_size=window_size,
+        alibi_slopes=alibi_slopes,
+        deterministic=deterministic,
+        return_attn_probs=return_attn_probs,
+    )
 
 
 def flash_attn_varlen_qkvpacked_func(
@@ -631,6 +868,25 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids):
 
     return q_embed, k_embed
 
+
+def apply_rotary_pos_emb_uniform(
+    q: Tensor,
+    k: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    batch_size: int,
+    seq_len: int,
+) -> Tuple[Tensor, Tensor]:
+    """Zero-gather RoPE broadcast for uniform packed sequences `[B*S, H, D]`."""
+    total_tokens, n_heads, head_dim = int(q.size(0)), int(q.size(1)), int(q.size(2))
+    cos_b = cos[:seq_len].view(1, seq_len, 1, head_dim)
+    sin_b = sin[:seq_len].view(1, seq_len, 1, head_dim)
+    q_4d = q.view(batch_size, seq_len, n_heads, head_dim)
+    k_4d = k.view(batch_size, seq_len, n_heads, head_dim)
+    q_embed = ((q_4d * cos_b) + (rotate_half(q_4d) * sin_b)).reshape(total_tokens, n_heads, head_dim)
+    k_embed = ((k_4d * cos_b) + (rotate_half(k_4d) * sin_b)).reshape(total_tokens, n_heads, head_dim)
+    return q_embed, k_embed
+
 _torch_compiler_disable = getattr(getattr(torch, "compiler", None), "disable", lambda fn: fn)
 
 
@@ -834,22 +1090,20 @@ class FlashSelfAttentionM(nn.Module):
 
             if self.args.use_rope:
                 q, k, v = qkv.unbind(1)
-
-                # Zero-sync vectorized Position IDs Gen
-                position_ids = layout.position_ids(x.device)
-
-                # Apply RoPE (Safe float32)
                 cos, sin = self.rotary_emb(v, seq_len=s_max)
-                q, k = apply_rotary_pos_emb(q, k, cos, sin, position_ids)
-
-                qkv = torch.stack([q, k, v], dim=1)
+                if layout.is_uniform and s_max > 0:
+                    q, k = apply_rotary_pos_emb_uniform(q, k, cos, sin, layout.batch_size, s_max)
+                else:
+                    # Zero-sync vectorized Position IDs Gen
+                    position_ids = layout.position_ids(x.device)
+                    q, k = apply_rotary_pos_emb(q, k, cos, sin, position_ids)
 
                 # Cache Update (if needed)
                 if is_save_cache:
                     self._write_prefill_kv_cache(k, v, layout, batch_size)
 
-                out = flash_attn_varlen_qkvpacked_func(
-                    qkv, dropout_p=(self.drop if self.training else 0.0), causal=is_causal,
+                out = flash_attn_varlen_qkv_unpacked_func(
+                    q, k, v, dropout_p=(self.drop if self.training else 0.0), causal=is_causal,
                     cu_seqlens=cu_seqlens, max_seqlen=s_max
                 )
             else:

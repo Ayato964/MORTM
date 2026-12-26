@@ -41,7 +41,7 @@ class _DefaultLearningProgress(LearningProgress):
 
         if math.isnan(norm) or math.isinf(norm):
             print(f"\033[31m 警告\033[0m：勾配NORMがNaN/Infです({norm})。パラメータ更新をスキップして勾配をリセットします。")
-            optimizer.zero_grad()
+            optimizer.zero_grad(set_to_none=True)
             return
 
         if norm > self.max_grad_norm * self.grad_norm_warn_factor:
@@ -50,7 +50,7 @@ class _DefaultLearningProgress(LearningProgress):
                 f"({norm:.4f})。学習率、またはバッチサイズを調整してください。")
 
         optimizer.step()
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=True)
         pass
 
     def get_gradient_norm(self, model):
