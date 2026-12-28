@@ -691,6 +691,13 @@ class DecodeChunkDepthHead(nn.Module):
         self.separate_rvq_layers = bool(getattr(args, "separate_rvq_layers", False))
         self.num_head_buckets = self.tokens_per_chunk if self.separate_rvq_layers else self.num_group
         self.use_instrument_tokens = bool(getattr(args, "use_instrument_tokens", False))
+        raw_depth_mode = str(getattr(args, "depth_input_mode", "prev") or "prev").strip().lower()
+        if raw_depth_mode not in ("prev", "cumsum"):
+            raise ValueError(
+                f"depth_input_mode must be 'prev' or 'cumsum', got {raw_depth_mode!r}."
+            )
+        self.depth_input_mode: str = raw_depth_mode
+        self._depth_cum_proj: Optional[Tensor] = None
 
         default_offset = INST_RVQ_TOKEN_OFFSET if self.use_instrument_tokens else RVQ_TOKEN_OFFSET
         self.token_offset = int(getattr(args, "token_offset", default_offset))
@@ -699,6 +706,7 @@ class DecodeChunkDepthHead(nn.Module):
         q_args = deepcopy(args)
         q_args.layer_arc = "q"
         q_args.d_layer = int(getattr(args, "depth_layers", 4))
+        q_args.position_length = max(int(self.tokens_per_chunk), 16)
         q_d_model = (
             args.build_depth_sublayer_args().d_model
             if hasattr(args, "build_depth_sublayer_args")
@@ -783,6 +791,100 @@ class DecodeChunkDepthHead(nn.Module):
     def weight(self) -> Tensor:
         return self.codebook_weight
 
+    def reset_depth_kv_cache(
+        self, batch_size: Optional[int] = None, clear_buffers: bool = False
+    ) -> None:
+        self._depth_cum_proj = None
+        for layer in self.depth_decoder.layers:
+            attn = getattr(layer, "self_attention", None)
+            if attn is None:
+                continue
+            if (
+                clear_buffers
+                or attn.kv_cache is None
+                or attn.cache_seqlens is None
+                or (batch_size is not None and int(attn.kv_cache[0].size(0)) != int(batch_size))
+            ):
+                attn.kv_cache = None
+                attn.cache_seqlens = None
+                attn._uniform_cache_len = None
+            else:
+                attn.cache_seqlens.zero_()
+                attn._uniform_cache_len = 0
+
+    def forward_step_cached(
+        self,
+        x: Tensor,
+        p_idx: int,
+        prev_sub_emb: Optional[Tensor] = None,
+        rvq_only: bool = False,
+    ) -> Tensor:
+        P = self.tokens_per_chunk
+        p_i = int(p_idx)
+        if not (0 <= p_i < P):
+            raise ValueError(f"p_idx must be in [0, {P - 1}], got {p_idx}.")
+
+        squeeze_seq = x.dim() == 3
+        if squeeze_seq:
+            if x.size(1) != 1:
+                raise ValueError(f"forward_step_cached expects seq_len=1, got shape {tuple(x.shape)}.")
+            h = x.squeeze(1)
+        elif x.dim() == 2:
+            h = x
+        else:
+            raise ValueError(f"forward_step_cached expects 2D [B, D] or 3D [B, 1, D], got {tuple(x.shape)}.")
+
+        batch_size = int(h.size(0))
+        if p_i == 0:
+            self.reset_depth_kv_cache(batch_size=batch_size, clear_buffers=False)
+            tok_in = h + self.depth_step_emb[0].to(dtype=h.dtype)
+        else:
+            if prev_sub_emb is None or self.depth_in_weight is None:
+                step_proj: Tensor = h.new_zeros((batch_size, self.d_model))
+            else:
+                if prev_sub_emb.dim() == 3 and prev_sub_emb.size(1) == 1:
+                    prev_sub_emb = prev_sub_emb.squeeze(1)
+                if prev_sub_emb.shape != (batch_size, self.sub_dim):
+                    raise ValueError(
+                        f"prev_sub_emb must have shape ({batch_size}, {self.sub_dim}), got {tuple(prev_sub_emb.shape)}."
+                    )
+                step_proj = F.linear(
+                    prev_sub_emb.to(dtype=h.dtype),
+                    self.depth_in_weight[p_i - 1].to(dtype=h.dtype),
+                )
+            if self.depth_input_mode == "cumsum":
+                self._depth_cum_proj = (
+                    step_proj
+                    if self._depth_cum_proj is None
+                    else (self._depth_cum_proj + step_proj)
+                )
+                proj_p = self._depth_cum_proj
+            else:
+                proj_p = step_proj
+            tok_in = h + proj_p + self.depth_step_emb[p_i].to(dtype=h.dtype)
+
+        tok_in_bf16 = tok_in.to(dtype=torch.bfloat16)
+        with torch.autocast(device_type=h.device.type, dtype=torch.bfloat16):
+            depth_out = self.depth_decoder(
+                tgt=tok_in_bf16,
+                tgt_is_causal=True,
+                cu_seqlens=None,
+                max_seqlen=None,
+                batch_size=None,
+                indices=None,
+                is_save_cache=True,
+            )
+        delta_p = depth_out - tok_in_bf16
+        x_depth_p = h.to(dtype=self.codebook_weight.dtype) + delta_p.to(dtype=self.codebook_weight.dtype)
+
+        head_idx = p_i if self.separate_rvq_layers else (p_i % self.num_group)
+        cb_p = F.linear(x_depth_p, self.codebook_weight[head_idx], self.codebook_bias[head_idx])
+        if rvq_only or self.special_decode is None:
+            out_p = cb_p
+        else:
+            out_p = torch.cat([self.special_decode(x_depth_p), cb_p], dim=-1)
+        return out_p.unsqueeze(1) if squeeze_seq else out_p
+
     def forward(
         self,
         x: Tensor,
@@ -839,6 +941,8 @@ class DecodeChunkDepthHead(nn.Module):
                         .reshape(batch_size, seq_len, p_idx, self.d_model)
                         .to(dtype=x.dtype)
                     )
+                    if self.depth_input_mode == "cumsum" and p_idx > 1:
+                        proj_sub = torch.cumsum(proj_sub, dim=2)
                 depth_seq_p = torch.cat([x.unsqueeze(2), x.unsqueeze(2) + proj_sub], dim=2) + step_bias
 
             num_depth_seqs = batch_size * seq_len
@@ -912,6 +1016,8 @@ class DecodeChunkDepthHead(nn.Module):
                 .reshape(batch_size, seq_len, P - 1, self.d_model)
                 .to(dtype=x.dtype)
             )
+            if self.depth_input_mode == "cumsum" and P > 2:
+                proj_shifted = torch.cumsum(proj_shifted, dim=2)
 
         x_base = x.unsqueeze(2).expand(batch_size, seq_len, P, self.d_model)
         step_bias_all = self.depth_step_emb.view(1, 1, P, self.d_model).to(dtype=x.dtype)

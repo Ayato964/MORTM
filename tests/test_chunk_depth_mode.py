@@ -832,56 +832,73 @@ def test_depth_bottleneck_spec_validation_and_runtime_causality():
     assert qlayer.ffn.w1.weight.shape == (96, 32)
 
 
-def test_symic_chunk_g1l16_600m_d2_configs_and_e2e_training():
+def test_symic_chunk_m6_configs_and_e2e_training():
     from mortm.models.modules.config import resolve_ablation_subdir
     from mortm.train.config import TrainArgs
     from run_mortm5_train import resolve_token_dir
 
-    cfg_path = "configs/models/mortm5/symic_main/symic_chunk_g1l16_600m_d2.json"
-    train_cfg_path = "configs/train/mortm5/symic_main_600m_2ep.json"
+    cfg_320m = "configs/models/mortm5/symic_main/symic_chunk_m6_320m.json"
+    cfg_600m = "configs/models/mortm5/symic_main/symic_chunk_m6_600m.json"
+    train_cfg_320m = "configs/train/mortm5/symic_m6_320m_3ep.json"
+    train_cfg_600m = "configs/train/mortm5/symic_m6_600m_1ep.json"
 
-    args_json = MORTM5Args(cfg_path)
-    args_preset = MORTM5Args("symic_chunk_g1l16_600m_d2")
-    assert args_json.to_dict() == args_preset.to_dict()
-    assert args_json.name == "MORTM5_SyMIc_Chunk_G1L16_600M_D2"
-    assert args_json.tokenizer_key == "m6_g1l16"
-    assert args_json.model_mode == "chunk"
-    assert args_json.vq_groups == 1
-    assert args_json.vq_layers == 16
-    assert args_json.encoder_layer == 16
-    assert args_json.step_unit_width == 16
-    assert args_json.depth_layers == 4
-    assert args_json.depth_dim_divisor == 2
-    assert args_json.depth_ffn_divisor == 2
-    assert resolve_ablation_subdir(model_name=args_json.name, ablation_id=cfg_path) == "symic_chunk_g1l16_600m_d2"
-    assert resolve_ablation_subdir("", "symic_chunk_g1l16_600m_d2") == "symic_chunk_g1l16_600m_d2"
-    assert resolve_token_dir(cfg_path, None) == os.path.join("out/mortm5_tokens", "m6_g1l16")
+    for cfg_path, preset_key, expected_name in (
+        (cfg_320m, "symic_chunk_m6_320m", "MORTM5_SyMIc_Chunk_M6_320M"),
+        (cfg_600m, "symic_chunk_m6_600m", "MORTM5_SyMIc_Chunk_M6_600M"),
+    ):
+        args_json = MORTM5Args(cfg_path)
+        args_preset = MORTM5Args(preset_key)
+        assert args_json.to_dict() == args_preset.to_dict()
+        assert args_json.name == expected_name
+        assert args_json.tokenizer_key == "m6_g1l8"
+        assert args_json.model_mode == "chunk"
+        assert args_json.vq_groups == 1
+        assert args_json.vq_layers == 8
+        assert args_json.encoder_layer == 8
+        assert args_json.codebook_size == 4096
+        assert args_json.step_unit_width == 8
+        assert args_json.depth_layers == 4
+        assert args_json.depth_dim_divisor == 1
+        assert args_json.depth_ffn_divisor == 1
+        assert args_json.depth_input_mode == "cumsum"
+        assert args_json.coarse_temp_layers == 2
+        assert resolve_ablation_subdir(model_name=args_json.name, ablation_id=cfg_path) == preset_key
+        assert resolve_ablation_subdir("", preset_key) == preset_key
+        assert resolve_token_dir(cfg_path, None) == os.path.join("out/mortm5_tokens", "m6_g1l8")
 
-    t_args = TrainArgs(train_cfg_path)
-    assert t_args.num_epochs == 2
-    assert t_args.batch_size == 64
-    assert t_args.accumulation_steps == 4
-    assert t_args.scheduler["type"] == "wsd"
-    assert t_args.scheduler["warmup_steps"] == 730
-    assert t_args.scheduler["total_steps"] == 29220
+    t_320 = TrainArgs(train_cfg_320m)
+    assert t_320.num_epochs == 3
+    assert t_320.batch_size == 64
+    assert t_320.accumulation_steps == 4
+    assert t_320.scheduler["type"] == "wsd"
+    assert t_320.scheduler["warmup_steps"] == 730
+    assert t_320.scheduler["total_steps"] == 43830
+    assert len(t_320.rvq_layer_loss_weights) == 8
+
+    t_600 = TrainArgs(train_cfg_600m)
+    assert t_600.num_epochs == 1
+    assert t_600.scheduler["total_steps"] == 14610
+    assert len(t_600.rvq_layer_loss_weights) == 8
 
     with tempfile.TemporaryDirectory() as tmpdir:
-        tok_dir = os.path.join(tmpdir, "m6_g1l16")
+        tok_dir = os.path.join(tmpdir, "m6_g1l8")
         save_dir = os.path.join(tmpdir, "ckpt")
         os.makedirs(tok_dir, exist_ok=True)
         os.makedirs(save_dir, exist_ok=True)
 
-        _write_synthetic_m4_split(tok_dir, "train", num_songs=4, chunks_per_song=12, vq_groups=1, vq_layers=16, codebook_size=64)
-        _write_synthetic_m4_split(tok_dir, "val", num_songs=2, chunks_per_song=12, vq_groups=1, vq_layers=16, codebook_size=64)
+        _write_synthetic_m4_split(tok_dir, "train", num_songs=4, chunks_per_song=12, vq_groups=1, vq_layers=8, codebook_size=64)
+        _write_synthetic_m4_split(tok_dir, "val", num_songs=2, chunks_per_song=12, vq_groups=1, vq_layers=8, codebook_size=64)
 
         tiny_args = _make_tiny_chunk_args(
-            name="MORTM5_Tiny_Chunk_G1L16",
-            tokenizer_key="m6_g1l16",
+            name="MORTM5_Tiny_Chunk_M6_G1L8",
+            tokenizer_key="m6_g1l8",
             vq_groups=1,
-            vq_layers=16,
-            encoder_layer=16,
-            depth_dim_divisor=2,
-            depth_ffn_divisor=2,
+            vq_layers=8,
+            encoder_layer=8,
+            depth_dim_divisor=1,
+            depth_ffn_divisor=1,
+            depth_input_mode="cumsum",
+            coarse_temp_layers=2,
             position_length=22,
         )
         tiny_model_cfg = os.path.join(tmpdir, "model.json")
@@ -903,6 +920,7 @@ def test_symic_chunk_g1l16_600m_d2_configs_and_e2e_training():
                     "val_total_tokens": 10000,
                     "shuffle": False,
                     "checkpoint_percents": [50, 100],
+                    "rvq_layer_loss_weights": [2.0, 1.6, 1.3, 1.1, 0.9, 0.75, 0.65, 0.55],
                     "scheduler": {
                         "type": "wsd",
                         "warmup_steps": 1,
@@ -920,7 +938,7 @@ def test_symic_chunk_g1l16_600m_d2_configs_and_e2e_training():
             train_config=tiny_train_cfg,
             token_directory=tok_dir,
             save_directory=save_dir,
-            version="test_g1l16_2ep",
+            version="test_m6_g1l8_2ep",
             progress=_CPUProgress(),
             project_name="",
             resume=False,
@@ -931,7 +949,7 @@ def test_symic_chunk_g1l16_600m_d2_configs_and_e2e_training():
         saved_pths = [fn for fn in os.listdir(sub_dir) if fn.endswith(".pth")]
         assert len(saved_pths) >= 1, f"Expected saved .pth in {sub_dir}, got {os.listdir(sub_dir)}"
 
-        # Load checkpoint, verify 16-layer loss stats (L0..L15) and generate()
+        # Load checkpoint, verify 8-layer loss stats (L0..L7) and generate()
         model = build_mortm5_ablation_model(tiny_args, progress=_CPUProgress())
         sd = torch.load(os.path.join(sub_dir, sorted(saved_pths)[-1]), map_location="cpu", weights_only=False)
         if isinstance(sd, dict) and "model_state_dict" in sd:
@@ -941,8 +959,8 @@ def test_symic_chunk_g1l16_600m_d2_configs_and_e2e_training():
 
         ds = MORTM5MemmapDataset.from_split_dir(tok_dir, "val", tiny_args)
         sample = ds[0].unsqueeze(0)
-        inp = sample[:, :-16]
-        tgt = sample[:, 16:]
+        inp = sample[:, :-8]
+        tgt = sample[:, 8:]
         with torch.no_grad():
             logits = model(inp, targets=tgt)
             local_tgt = model.format_training_targets(tgt)
@@ -951,8 +969,8 @@ def test_symic_chunk_g1l16_600m_d2_configs_and_e2e_training():
             )
             assert l_stats is not None
             loss_sums, tok_counts = l_stats
-            assert loss_sums.shape == (16,)
-            assert tok_counts.shape == (16,)
+            assert loss_sums.shape == (8,)
+            assert tok_counts.shape == (8,)
             assert bool((tok_counts > 0).all().item())
 
             gen_out = model.generate(
@@ -962,46 +980,123 @@ def test_symic_chunk_g1l16_600m_d2_configs_and_e2e_training():
                 temperature=1.0,
                 return_flat=False,
             )
-            # 5 prefix + 2 chunks + 1 EOS = 8 steps, 16 tokens/step
-            assert gen_out.shape == (1, 8, 16)
+            # 5 prefix + 2 chunks + 1 EOS = 8 steps, 8 tokens/step
+            assert gen_out.shape == (1, 8, 8)
 
 
 def test_depth_grad_checkpoint_tokens_resolution():
     from mortm.models.modules.layers import DecodeChunkDepthHead
 
-    args_600m = MORTM5Args("configs/models/mortm5/symic_main/symic_chunk_g1l16_600m_d2.json")
+    args_600m = MORTM5Args("configs/models/mortm5/symic_main/symic_chunk_m6_600m.json")
     # <= 24GB GPU keeps default 16384 checkpoint threshold
     assert (
         DecodeChunkDepthHead._resolve_depth_grad_checkpoint_tokens(
-            args_600m, q_d_model=768, depth_layers=4, total_vram_bytes=24 * (1024 ** 3)
+            args_600m, q_d_model=1536, depth_layers=4, total_vram_bytes=24 * (1024 ** 3)
         )
         == 16384
     )
-    # >= 38GB GPU scales threshold by activation-memory parity factor ((1536*22)//(768*4)=11 -> 180224)
+    # >= 38GB GPU scales threshold by activation-memory parity factor ((1536*22)//(1536*4)=5 -> 81920)
     assert (
         DecodeChunkDepthHead._resolve_depth_grad_checkpoint_tokens(
-            args_600m, q_d_model=768, depth_layers=4, total_vram_bytes=40 * (1024 ** 3)
+            args_600m, q_d_model=1536, depth_layers=4, total_vram_bytes=40 * (1024 ** 3)
         )
-        == 180224
+        == 81920
     )
     # Explicit grad_checkpoint_tokens overrides auto-scaling
-    args_custom = MORTM5Args("configs/models/mortm5/symic_main/symic_chunk_g1l16_600m_d2.json")
+    args_custom = MORTM5Args("configs/models/mortm5/symic_main/symic_chunk_m6_600m.json")
     args_custom.grad_checkpoint_tokens = 8192
     assert (
         DecodeChunkDepthHead._resolve_depth_grad_checkpoint_tokens(
-            args_custom, q_d_model=768, depth_layers=4, total_vram_bytes=80 * (1024 ** 3)
+            args_custom, q_d_model=1536, depth_layers=4, total_vram_bytes=80 * (1024 ** 3)
         )
         == 8192
     )
     # Explicit depth_grad_checkpoint_tokens always wins
-    args_explicit = MORTM5Args("configs/models/mortm5/symic_main/symic_chunk_g1l16_600m_d2.json")
+    args_explicit = MORTM5Args("configs/models/mortm5/symic_main/symic_chunk_m6_600m.json")
     args_explicit.depth_grad_checkpoint_tokens = 0
     assert (
         DecodeChunkDepthHead._resolve_depth_grad_checkpoint_tokens(
-            args_explicit, q_d_model=768, depth_layers=4, total_vram_bytes=16 * (1024 ** 3)
+            args_explicit, q_d_model=1536, depth_layers=4, total_vram_bytes=16 * (1024 ** 3)
         )
         == 0
     )
+
+
+def test_depth_forward_step_cached_parity_and_greedy_generate():
+    torch.manual_seed(2027)
+    args = _make_tiny_chunk_args(
+        name="MORTM5_Tiny_Chunk_M6_KVCache",
+        tokenizer_key="m6_g1l8",
+        vq_groups=1,
+        vq_layers=8,
+        encoder_layer=8,
+        depth_dim_divisor=1,
+        depth_ffn_divisor=1,
+        depth_input_mode="cumsum",
+        coarse_temp_layers=2,
+        position_length=22,
+    )
+    model = build_mortm5_ablation_model(args, progress=_CPUProgress()).eval()
+    for layer in model.Wout.depth_decoder.layers:
+        torch.nn.init.normal_(layer.q_up.weight, std=0.05)
+
+    # Compact Depth KV-cache position_length check
+    assert model.Wout.depth_decoder.layers[0].self_attention.args.position_length == 16
+
+    with torch.no_grad():
+        B = 2
+        h = torch.randn(B, args.d_model)
+        tgt_chunk = torch.randint(133, 133 + 64, (B, 8), dtype=torch.long)
+        step_embs = model._extract_shifted_chunk_embeddings(tgt_chunk)  # [B, 7, sub_dim]
+
+        # Full logits parity: forward_step_cached vs forward(target_pos=p_i)
+        cached_logits = []
+        for p_i in range(8):
+            prev_e = None if p_i == 0 else step_embs[:, p_i - 1, :]
+            out_full = model.Wout.forward_step_cached(h, p_idx=p_i, prev_sub_emb=prev_e, rvq_only=False)
+            ref_full = model.Wout(h, step_embs=step_embs, target_pos=p_i)
+            assert torch.allclose(out_full, ref_full, atol=1e-4, rtol=1e-3), f"Mismatch at p_i={p_i}"
+            cached_logits.append(out_full)
+
+        # Verify KV buffer reuse in-place when resetting at p_idx=0
+        kv_ptr_before = model.Wout.depth_decoder.layers[0].self_attention.kv_cache[0].data_ptr()
+        for p_i in range(8):
+            prev_e = None if p_i == 0 else step_embs[:, p_i - 1, :]
+            out_rvq = model.Wout.forward_step_cached(h, p_idx=p_i, prev_sub_emb=prev_e, rvq_only=True)
+            assert out_rvq.shape == (B, args.codebook_size)
+            assert torch.allclose(out_rvq, cached_logits[p_i][..., model.token_offset :], atol=1e-4, rtol=1e-3)
+        kv_ptr_after = model.Wout.depth_decoder.layers[0].self_attention.kv_cache[0].data_ptr()
+        assert kv_ptr_after == kv_ptr_before
+
+        # Clear buffers
+        model.Wout.reset_depth_kv_cache(clear_buffers=True)
+        assert model.Wout.depth_decoder.layers[0].self_attention.kv_cache is None
+
+        # Greedy generate() exact parity vs uncached Depth target_pos reference
+        prompt = model.build_prefix_tokens(slot_codes=[SLOT_CODE_DRUMS, 0, 24, SLOT_CODE_EMPTY], batch_size=1)
+        gen_fast = model.generate(num_chunks=2, prompt=prompt, temperature=0.0, append_eos=False)
+
+        # Build uncached reference for those same 2 chunks
+        model.reset_kv_cache()
+        h_ref = model._forward_backbone_last_hidden(prompt, is_prefill=True)
+        ref_seq = [prompt]
+        for _ in range(2):
+            cur_embs = torch.zeros((1, 7, model.sub_dim), dtype=model.embedding.weight.dtype)
+            toks = []
+            for p_i in range(8):
+                logits_p = model.Wout(h_ref, step_embs=cur_embs, target_pos=p_i).float()
+                rvq_p = logits_p[:, model.token_offset :]
+                local_k = rvq_p.argmax(dim=-1)
+                toks.append(local_k + model.token_offset)
+                if p_i < 7:
+                    cur_embs[:, p_i, :] = model.embedding(model.token_offset + model.slot_offsets[p_i] + local_k)
+            next_g = model.local_to_global_ids(torch.stack(toks, dim=-1)).unsqueeze(1)
+            ref_seq.append(next_g)
+            h_ref = model._forward_backbone_last_hidden(next_g, is_prefill=False)
+        gen_ref = torch.cat(ref_seq, dim=1)
+        model.reset_kv_cache()
+        assert torch.equal(gen_fast, gen_ref)
+
 
 
 

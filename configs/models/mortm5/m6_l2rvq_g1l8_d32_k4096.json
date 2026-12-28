@@ -1,5 +1,5 @@
 {
-  "name": "MORTM5",
+  "name": "MORTM5_M6_L2RVQ_G1L8_D32_K4096",
   "d_model": 2048,
   "dim_feedforward": 2048,
   "num_heads": 8,
@@ -11,12 +11,13 @@
   "max_channel": 256,
   "bottle_channel": 128,
   "extra_bottle_blocks": 2,
-  "encoder_wout": 128,
-  "vq_type": "factorized",
+  "encoder_wout": 32,
+  "vq_type": "l2_rvq",
   "vq_groups": 1,
-  "encoder_layer": 16,
-  "codebook_dim": 16,
-  "codebook_size": 2048,
+  "encoder_layer": 8,
+  "codebook_dim": 32,
+  "codebook_size": 4096,
   "quantizer_dropout": 0.5,
+  "onset_velocity_bins": 16,
   "position_length": 4096
 }

@@ -2061,6 +2061,8 @@ async def train_multi_step(request: Request):
     for start in range(0, n_total, batch_size):
         sub_u8 = arr_u8[start : start + batch_size]
         x = torch.from_numpy(sub_u8).to(device=DEVICE, dtype=torch.float32, non_blocking=True).div_(254.0)
+        if hasattr(model, "preprocess_input"):
+            x = model.preprocess_input(x)
 
         optimizer.zero_grad(set_to_none=True)
         with torch.autocast(device_type=DEVICE.type, dtype=torch.bfloat16):
@@ -2097,6 +2099,8 @@ def _run_big_batch_worker(raw_comp: bytes, batch_size: int):
         for start in range(0, n_total, batch_size):
             sub_u8 = arr_u8[start : start + batch_size]
             x = torch.from_numpy(sub_u8).to(device=DEVICE, dtype=torch.float32, non_blocking=True).div_(254.0)
+            if hasattr(model, "preprocess_input"):
+                x = model.preprocess_input(x)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=DEVICE.type, dtype=torch.bfloat16):
                 recon, _tokens, commit = model(x)

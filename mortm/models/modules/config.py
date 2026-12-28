@@ -7,7 +7,30 @@ import os
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 
-SUPPORTED_VQ_TYPES = frozenset({"grouped", "factorized"})
+SUPPORTED_VQ_TYPES = frozenset({"grouped", "factorized", "l2_rvq"})
+SUPPORTED_DEPTH_INPUT_MODES = frozenset({"prev", "cumsum"})
+
+
+def _parse_depth_input_mode_config(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError(
+            f"depth_input_mode must be a string in {sorted(SUPPORTED_DEPTH_INPUT_MODES)}, got {value!r}."
+        )
+    normalized = value.strip().lower()
+    if normalized not in SUPPORTED_DEPTH_INPUT_MODES:
+        raise ValueError(
+            f"depth_input_mode must be one of {sorted(SUPPORTED_DEPTH_INPUT_MODES)}, got {value!r}."
+        )
+    return normalized
+
+
+def _parse_onset_velocity_bins_config(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise ValueError(f"onset_velocity_bins must be an int (0 or >= 2), got {value!r}.")
+    int_val = int(value)
+    if int_val != 0 and int_val < 2:
+        raise ValueError(f"onset_velocity_bins must be 0 or >= 2, got {int_val}.")
+    return int_val
 
 
 def _parse_positive_int_config(value: Any, field_name: str) -> int:
@@ -58,6 +81,7 @@ class MidiVisionVQSpec:
     codebook_size: int = 2048
     quantizer_dropout: float = 0.0
     use_pre_vq_norm: bool = True
+    onset_velocity_bins: int = 0
 
     def __post_init__(self) -> None:
         vq_type = _parse_vq_type_config(self.vq_type)
@@ -70,6 +94,7 @@ class MidiVisionVQSpec:
             raise ValueError(f"codebook_size must be >= 2, got {codebook_size}.")
         quantizer_dropout = _parse_unit_float_config(self.quantizer_dropout, "quantizer_dropout")
         use_pre_vq_norm = bool(self.use_pre_vq_norm)
+        onset_velocity_bins = _parse_onset_velocity_bins_config(self.onset_velocity_bins)
 
         if encoder_wout % vq_groups != 0:
             raise ValueError(
@@ -80,6 +105,16 @@ class MidiVisionVQSpec:
             raise ValueError(
                 f"vq_type='factorized' requires vq_groups == 1, got {vq_groups}."
             )
+        if vq_type == "l2_rvq":
+            if vq_groups != 1:
+                raise ValueError(
+                    f"vq_type='l2_rvq' requires vq_groups == 1, got {vq_groups}."
+                )
+            if codebook_dim != encoder_wout:
+                raise ValueError(
+                    f"vq_type='l2_rvq' requires codebook_dim == encoder_wout "
+                    f"({encoder_wout}), got {codebook_dim}."
+                )
         if vq_type == "grouped":
             if codebook_dim != group_dim:
                 raise ValueError(
@@ -99,6 +134,7 @@ class MidiVisionVQSpec:
         object.__setattr__(self, "codebook_size", codebook_size)
         object.__setattr__(self, "quantizer_dropout", quantizer_dropout)
         object.__setattr__(self, "use_pre_vq_norm", use_pre_vq_norm)
+        object.__setattr__(self, "onset_velocity_bins", onset_velocity_bins)
 
     @property
     def pre_vq_norm_dim(self) -> int:
@@ -131,6 +167,8 @@ class MidiVisionVQSpec:
         quantizer_dropout = 0.0 if raw_qd is None else raw_qd
         raw_pre_norm = getattr(args, "use_pre_vq_norm", True)
         use_pre_vq_norm = True if raw_pre_norm is None else bool(raw_pre_norm)
+        raw_vel_bins = getattr(args, "onset_velocity_bins", 0)
+        onset_velocity_bins = 0 if raw_vel_bins is None else raw_vel_bins
 
         return cls(
             vq_type=vq_type,
@@ -141,6 +179,7 @@ class MidiVisionVQSpec:
             codebook_size=codebook_size,
             quantizer_dropout=quantizer_dropout,
             use_pre_vq_norm=use_pre_vq_norm,
+            onset_velocity_bins=onset_velocity_bins,
         )
 
 
@@ -352,8 +391,12 @@ _MORTM5_PRESET_ALIASES: Dict[str, str] = {
     "mortm5_symic_chunk_600m": "symic_chunk_600m",
     "symic_chunk_600m_d2": "symic_chunk_600m_d2",
     "mortm5_symic_chunk_600m_d2": "symic_chunk_600m_d2",
-    "symic_chunk_g1l16_600m_d2": "symic_chunk_g1l16_600m_d2",
-    "mortm5_symic_chunk_g1l16_600m_d2": "symic_chunk_g1l16_600m_d2",
+    "symic_chunk_m6_320m": "symic_chunk_m6_320m",
+    "mortm5_symic_chunk_m6_320m": "symic_chunk_m6_320m",
+    "symic_m6_320m": "symic_chunk_m6_320m",
+    "symic_chunk_m6_600m": "symic_chunk_m6_600m",
+    "mortm5_symic_chunk_m6_600m": "symic_chunk_m6_600m",
+    "symic_m6_600m": "symic_chunk_m6_600m",
     "symic_chunk_1.4b": "symic_chunk_1.4b",
     "symic_chunk_1_4b": "symic_chunk_1.4b",
     "mortm5_symic_chunk_1.4b": "symic_chunk_1.4b",
@@ -377,7 +420,8 @@ _MORTM5_ABLATION_SUBDIR_MAP: Dict[str, str] = {
     "symic_600m": "symic_g4l4_600m", "symic_g4l4_600m": "symic_g4l4_600m", "mortm5_symic_g4l4_600m": "symic_g4l4_600m",
     "symic_chunk": "symic_chunk_600m", "symic_chunk_600m": "symic_chunk_600m", "mortm5_symic_chunk_600m": "symic_chunk_600m",
     "symic_chunk_600m_d2": "symic_chunk_600m_d2", "mortm5_symic_chunk_600m_d2": "symic_chunk_600m_d2",
-    "symic_chunk_g1l16_600m_d2": "symic_chunk_g1l16_600m_d2", "mortm5_symic_chunk_g1l16_600m_d2": "symic_chunk_g1l16_600m_d2",
+    "symic_chunk_m6_320m": "symic_chunk_m6_320m", "mortm5_symic_chunk_m6_320m": "symic_chunk_m6_320m", "symic_m6_320m": "symic_chunk_m6_320m",
+    "symic_chunk_m6_600m": "symic_chunk_m6_600m", "mortm5_symic_chunk_m6_600m": "symic_chunk_m6_600m", "symic_m6_600m": "symic_chunk_m6_600m",
     "symic_chunk_1.4b": "symic_chunk_1_4b", "symic_chunk_1_4b": "symic_chunk_1_4b",
     "mortm5_symic_chunk_1.4b": "symic_chunk_1_4b", "mortm5_symic_chunk_1_4b": "symic_chunk_1_4b",
     "octuple": "octuple_160m", "octuple_mmt": "octuple_160m", "octuple_160m": "octuple_160m", "mortm5_octuple_mmt_160m": "octuple_160m",
@@ -511,19 +555,49 @@ MORTM5_SYMIC_MAIN_PRESETS: Dict[str, Dict[str, Any]] = {
         "use_bias": False,
         "use_moe_decoder": False,
     },
-    "symic_chunk_g1l16_600m_d2": {
-        "name": "MORTM5_SyMIc_Chunk_G1L16_600M_D2",
-        "tokenizer_key": "m6_g1l16",
+    "symic_chunk_m6_320m": {
+        "name": "MORTM5_SyMIc_Chunk_M6_320M",
+        "tokenizer_key": "m6_g1l8",
         "model_mode": "chunk",
         "separate_rvq_layers": True,
         "use_instrument_tokens": True,
         "token_offset": 133,
         "vocab_size": 32901,
         "vq_groups": 1,
-        "vq_layers": 16,
-        "encoder_layer": 16,
-        "encoder_wout": 128,
-        "codebook_size": 2048,
+        "vq_layers": 8,
+        "encoder_layer": 8,
+        "encoder_wout": 32,
+        "codebook_size": 4096,
+        "d_model": 1024,
+        "d_layer": 16,
+        "num_heads": 16,
+        "dim_feedforward": 3072,
+        "dropout": 0.0,
+        "position_length": 134,
+        "depth_layers": 4,
+        "depth_dim_divisor": 1,
+        "depth_ffn_divisor": 1,
+        "depth_input_mode": "cumsum",
+        "coarse_temp_layers": 2,
+        "norm_type": "rmsnorm",
+        "use_rope": True,
+        "use_silu": True,
+        "use_bias": False,
+        "use_moe_decoder": False,
+    },
+    "symic_chunk_m6_600m": {
+        "name": "MORTM5_SyMIc_Chunk_M6_600M",
+        "tokenizer_key": "m6_g1l8",
+        "model_mode": "chunk",
+        "separate_rvq_layers": True,
+        "use_instrument_tokens": True,
+        "token_offset": 133,
+        "vocab_size": 32901,
+        "vq_groups": 1,
+        "vq_layers": 8,
+        "encoder_layer": 8,
+        "encoder_wout": 32,
+        "codebook_size": 4096,
         "d_model": 1536,
         "d_layer": 22,
         "num_heads": 24,
@@ -531,8 +605,10 @@ MORTM5_SYMIC_MAIN_PRESETS: Dict[str, Dict[str, Any]] = {
         "dropout": 0.0,
         "position_length": 134,
         "depth_layers": 4,
-        "depth_dim_divisor": 2,
-        "depth_ffn_divisor": 2,
+        "depth_dim_divisor": 1,
+        "depth_ffn_divisor": 1,
+        "depth_input_mode": "cumsum",
+        "coarse_temp_layers": 2,
         "norm_type": "rmsnorm",
         "use_rope": True,
         "use_silu": True,
@@ -835,6 +911,18 @@ class MORTM5Args(MORTMArgs):
         )
         self.codebook_size = 1024 if data.get("codebook_size") is None else int(data["codebook_size"])
         self.use_pre_vq_norm = True if data.get("use_pre_vq_norm") is None else bool(data["use_pre_vq_norm"])
+        raw_vel_bins = data.get("onset_velocity_bins")
+        self.onset_velocity_bins: int = (
+            0 if raw_vel_bins is None else _parse_onset_velocity_bins_config(raw_vel_bins)
+        )
+        raw_depth_input_mode = data.get("depth_input_mode")
+        self.depth_input_mode: str = (
+            "prev" if raw_depth_input_mode is None else _parse_depth_input_mode_config(raw_depth_input_mode)
+        )
+        raw_coarse_layers = data.get("coarse_temp_layers")
+        self.coarse_temp_layers: int = (
+            1 if raw_coarse_layers is None else _parse_positive_int_config(raw_coarse_layers, "coarse_temp_layers")
+        )
 
         self.pad_token_id = PAD_TOKEN_ID
         self.bos_token_id = BOS_TOKEN_ID
@@ -887,6 +975,7 @@ class MORTM5Args(MORTMArgs):
                 codebook_size=self.codebook_size,
                 quantizer_dropout=self.quantizer_dropout,
                 use_pre_vq_norm=self.use_pre_vq_norm,
+                onset_velocity_bins=self.onset_velocity_bins,
             )
             self.backbone_spec: Optional[MidiVisionBackboneSpec] = MidiVisionBackboneSpec.from_args(self)
         else:
@@ -1006,6 +1095,12 @@ class MORTM5Args(MORTMArgs):
             out["codebook_dim"] = int(self.codebook_dim)
         if self.quantizer_dropout != 0.0 or "quantizer_dropout" in out:
             out["quantizer_dropout"] = float(self.quantizer_dropout)
+        if self.onset_velocity_bins != 0 or "onset_velocity_bins" in out:
+            out["onset_velocity_bins"] = int(self.onset_velocity_bins)
+        if self.depth_input_mode != "prev" or "depth_input_mode" in out:
+            out["depth_input_mode"] = str(self.depth_input_mode)
+        if self.coarse_temp_layers != 1 or "coarse_temp_layers" in out:
+            out["coarse_temp_layers"] = int(self.coarse_temp_layers)
         if self.model_mode == "octuple":
             out["octuple_attr_sizes"] = [int(x) for x in self.octuple_attr_sizes]
         if self.model_mode == "remi":

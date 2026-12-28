@@ -9,7 +9,7 @@
   "big_batch_size": 16384,
   "batch_size": 64,
   "accumulation_steps": 4,
-  "num_epochs": 2,
+  "num_epochs": 3,
   "is_save_training_progress": true,
   "val_total_tokens": 250000000,
   "train_dataset_split": 0.99,
@@ -20,13 +20,23 @@
     75,
     100
   ],
+  "rvq_layer_loss_weights": [
+    2.0,
+    1.6,
+    1.3,
+    1.1,
+    0.9,
+    0.75,
+    0.65,
+    0.55
+  ],
   "scheduler": {
     "type": "wsd",
     "warmup_steps": 730,
-    "stable_ratio": 0.90,
+    "stable_ratio": 0.85,
     "min_lr_ratio": 0.02,
-    "total_steps": 29220,
+    "total_steps": 43830,
     "auto_total_steps": true
   },
-  "_note": "SyMIc-Chunk G1L16 600M D2 Iso-FLOPs 2-Epoch Run (Main 622.92M / Depth 37.76M / Total 719.01M, 16-bar split, batch_size=64 x accum=4 = 256 segments = 4,096 bars/step, 29,220 steps, 6.61e18 FLOPs = 1.03x REMI 160M 1ep): Muon (match_rms_adamw) + AdamW, wd=0.1, WSD Scheduler (730-step warmup + 90% stable at 1e-3 + cosine cooldown to 2e-5). pct50 = End of Epoch 1."
+  "_note": "True M6 SyMIc-Chunk 320M 3-Epoch Run (m6_g1l8 L2-RVQ G=1 L=8 K=4096 16-bin velocity, full-width Depth cumsum, coarse-weighted layer CE, 16-bar split, batch_size=64 x accum=4 = 256 segments/step, 43,830 steps): Muon (match_rms_adamw) + AdamW, wd=0.1, WSD Scheduler (730 warmup + 85% stable at 1e-3 + 15% cosine cooldown to 2e-5)."
 }

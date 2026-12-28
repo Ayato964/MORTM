@@ -387,6 +387,9 @@ class MidiVisionTrainSet(AbstractTrainSet):
             x = x.float().div_(254.0)
         else:
             x = x.float()
+        raw_m = model.module if hasattr(model, "module") else model
+        if hasattr(raw_m, "preprocess_input"):
+            x = raw_m.preprocess_input(x)
         reconstructed, tokens, commit_loss = model(x)
         if model.training:
             self.all_tokens += tokens.numel()

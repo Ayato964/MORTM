@@ -584,3 +584,62 @@ def test_uniform_rope_and_flash_self_attention_unpacked_parity():
     assert x_var.grad is not None and torch.isfinite(x_var.grad).all()
 
 
+def test_causal_sdpa_zero_future_leak_cpu_and_mps():
+    devices = [torch.device("cpu")]
+    if torch.backends.mps.is_available():
+        devices.append(torch.device("mps"))
+
+    seq_len = 69
+    cutoff = 37
+    n_heads, head_dim = 4, 32
+    d_model = n_heads * head_dim
+
+    for dev in devices:
+        torch.manual_seed(17)
+        strategy = BatchedSdpaVarlenQkvStrategy()
+        cu = torch.tensor([0, seq_len], dtype=torch.int32, device=dev)
+
+        q = torch.randn(seq_len, n_heads, head_dim, device=dev, dtype=torch.bfloat16)
+        k_a = torch.randn(seq_len, n_heads, head_dim, device=dev, dtype=torch.bfloat16)
+        v_a = torch.randn(seq_len, n_heads, head_dim, device=dev, dtype=torch.bfloat16)
+        k_b = k_a.clone()
+        v_b = v_a.clone()
+        k_b[cutoff:] = k_b[cutoff:] + 100.0
+        v_b[cutoff:] = v_b[cutoff:] + 100.0
+
+        out_a = strategy.execute_unpacked(q, k_a, v_a, cu_seqlens=cu, max_seqlen=seq_len, causal=True)
+        out_b = strategy.execute_unpacked(q, k_b, v_b, cu_seqlens=cu, max_seqlen=seq_len, causal=True)
+        assert (out_a[:cutoff] - out_b[:cutoff]).abs().max().item() == 0.0, f"SDPA future leak on {dev}"
+
+        args = MORTMArgs(
+            {
+                "d_model": d_model,
+                "num_heads": n_heads,
+                "dim_feedforward": 256,
+                "dropout": 0.0,
+                "position_length": 128,
+                "use_rope": True,
+                "use_silu": True,
+                "use_bias": False,
+            }
+        )
+        attn = FlashSelfAttentionM(args).to(dev).eval()
+        x_a = torch.randn(seq_len, d_model, device=dev, dtype=torch.bfloat16)
+        x_b = x_a.clone()
+        x_b[cutoff:] = x_b[cutoff:] + 100.0
+
+        with torch.inference_mode():
+            for save_cache in (False, True):
+                attn.kv_cache = None
+                attn.cache_seqlens = None
+                attn._uniform_cache_len = None
+                ya = attn(x_a, is_causal=True, cu_seqlens=cu, max_seqlen=seq_len, batch_size=1, is_save_cache=save_cache)
+                attn.kv_cache = None
+                attn.cache_seqlens = None
+                attn._uniform_cache_len = None
+                yb = attn(x_b, is_causal=True, cu_seqlens=cu, max_seqlen=seq_len, batch_size=1, is_save_cache=save_cache)
+                assert (ya[:cutoff] - yb[:cutoff]).abs().max().item() == 0.0, (
+                    f"FlashSelfAttentionM future leak on {dev} (is_save_cache={save_cache})"
+                )
+
+

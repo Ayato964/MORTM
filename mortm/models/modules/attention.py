@@ -176,6 +176,49 @@ def _build_alibi_bias(
     return bias.unsqueeze(0).to(dtype)
 
 
+_MPS_CAUSAL_MASK_CACHE: dict[Tuple[int, int], Tensor] = {}
+_MPS_CAUSAL_MASK_CACHE_MAX: int = 64
+
+
+def _get_mps_causal_mask(q_len: int, k_len: int, device: torch.device) -> Tensor:
+    key = (int(q_len), int(k_len))
+    cached = _MPS_CAUSAL_MASK_CACHE.get(key)
+    if cached is not None and cached.device == device:
+        return cached
+    if len(_MPS_CAUSAL_MASK_CACHE) >= _MPS_CAUSAL_MASK_CACHE_MAX:
+        _MPS_CAUSAL_MASK_CACHE.clear()
+    mask = torch.ones((key[0], key[1]), dtype=torch.bool, device=device).tril(
+        diagonal=max(0, key[1] - key[0])
+    )
+    _MPS_CAUSAL_MASK_CACHE[key] = mask
+    return mask
+
+
+def _safe_sdpa(
+    q: Tensor,
+    k: Tensor,
+    v: Tensor,
+    attn_mask: Optional[Tensor] = None,
+    dropout_p: float = 0.0,
+    is_causal: bool = False,
+    scale: Optional[float] = None,
+) -> Tensor:
+    # Work around PyTorch 2.10 Apple Silicon MPS Metal kernel bug where
+    # scaled_dot_product_attention(..., is_causal=True) leaks future tokens
+    # for bf16/fp16 sequences longer than 16.
+    if (
+        is_causal
+        and attn_mask is None
+        and q.device.type == "mps"
+        and q.dtype in (torch.bfloat16, torch.float16)
+    ):
+        attn_mask = _get_mps_causal_mask(int(q.size(-2)), int(k.size(-2)), q.device)
+        is_causal = False
+    return torch.nn.functional.scaled_dot_product_attention(
+        q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale
+    )
+
+
 @dataclass(frozen=True)
 class SdpaGridLimitPolicy:
     """Immutable value object guarding CUDA 65,535 gridDim limits for batched SDPA/FlashAttention."""
@@ -365,10 +408,10 @@ class BatchedSdpaVarlenQkvStrategy(VarlenQkvAttentionStrategy):
         bsz, n_heads = int(q_t.size(0)), int(q_t.size(1))
         if not self.grid_policy.needs_chunking(bsz, n_heads):
             if attn_mask is not None:
-                return torch.nn.functional.scaled_dot_product_attention(
+                return _safe_sdpa(
                     q_t, k_t, v_t, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=False, scale=softmax_scale
                 )
-            return torch.nn.functional.scaled_dot_product_attention(
+            return _safe_sdpa(
                 q_t, k_t, v_t, dropout_p=dropout_p, is_causal=is_causal, scale=softmax_scale
             )
 
@@ -378,7 +421,7 @@ class BatchedSdpaVarlenQkvStrategy(VarlenQkvAttentionStrategy):
             b1 = min(bsz, b0 + chunk_bsz)
             if attn_mask is not None:
                 outs.append(
-                    torch.nn.functional.scaled_dot_product_attention(
+                    _safe_sdpa(
                         q_t[b0:b1],
                         k_t[b0:b1],
                         v_t[b0:b1],
@@ -390,7 +433,7 @@ class BatchedSdpaVarlenQkvStrategy(VarlenQkvAttentionStrategy):
                 )
             else:
                 outs.append(
-                    torch.nn.functional.scaled_dot_product_attention(
+                    _safe_sdpa(
                         q_t[b0:b1],
                         k_t[b0:b1],
                         v_t[b0:b1],
@@ -478,11 +521,11 @@ class BatchedSdpaVarlenQkvStrategy(VarlenQkvAttentionStrategy):
             seq_l = e - s
             if alibi_slopes is not None:
                 attn_mask = _build_alibi_bias(seq_l, seq_l, alibi_slopes, causal, q.device, q.dtype)
-                o_i = torch.nn.functional.scaled_dot_product_attention(
+                o_i = _safe_sdpa(
                     q_i, k_i, v_i, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=False, scale=softmax_scale
                 )
             else:
-                o_i = torch.nn.functional.scaled_dot_product_attention(
+                o_i = _safe_sdpa(
                     q_i, k_i, v_i, dropout_p=dropout_p, is_causal=causal, scale=softmax_scale
                 )
             outs.append(o_i.squeeze(0).permute(1, 0, 2))
@@ -639,11 +682,11 @@ def flash_attn_varlen_kvpacked_func(
         Lq, Lk = eq - sq, ek - sk
         if alibi_slopes is not None:
             attn_mask = _build_alibi_bias(Lq, Lk, alibi_slopes, causal, q.device, q.dtype)
-            o_i = torch.nn.functional.scaled_dot_product_attention(
+            o_i = _safe_sdpa(
                 q_i, k_i, v_i, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=False, scale=softmax_scale
             )
         else:
-            o_i = torch.nn.functional.scaled_dot_product_attention(
+            o_i = _safe_sdpa(
                 q_i, k_i, v_i, dropout_p=dropout_p, is_causal=causal, scale=softmax_scale
             )
         outs.append(o_i.squeeze(0).permute(1, 0, 2))
@@ -681,11 +724,11 @@ def flash_attn_kvpacked_func(
     v_t = v.permute(0, 2, 1, 3)
     if alibi_slopes is not None:
         attn_mask = _build_alibi_bias(q.shape[1], k.shape[1], alibi_slopes, causal, q.device, q.dtype)
-        o_t = torch.nn.functional.scaled_dot_product_attention(
+        o_t = _safe_sdpa(
             q_t, k_t, v_t, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=False, scale=softmax_scale
         )
     else:
-        o_t = torch.nn.functional.scaled_dot_product_attention(
+        o_t = _safe_sdpa(
             q_t, k_t, v_t, dropout_p=dropout_p, is_causal=causal, scale=softmax_scale
         )
     return o_t.permute(0, 2, 1, 3)
@@ -759,11 +802,11 @@ def flash_attn_with_kvcache(
         v_bh = v_cache[:, :end_pos].transpose(1, 2)
         if alibi_slopes is not None:
             attn_mask = _build_alibi_bias(Sq, end_pos, alibi_slopes, causal and Sq > 1, q.device, q.dtype)
-            out_bh = torch.nn.functional.scaled_dot_product_attention(
+            out_bh = _safe_sdpa(
                 q_bh, k_bh, v_bh, attn_mask=attn_mask, dropout_p=0.0, is_causal=False, scale=softmax_scale
             )
         else:
-            out_bh = torch.nn.functional.scaled_dot_product_attention(
+            out_bh = _safe_sdpa(
                 q_bh, k_bh, v_bh, dropout_p=0.0, is_causal=(causal and Sq > 1), scale=softmax_scale
             )
         return out_bh.transpose(1, 2)
@@ -781,7 +824,7 @@ def flash_attn_with_kvcache(
             end_long = pos_long
             max_end = max(1, max(lens_list))
         valid_mask = torch.arange(max_end, device=q.device).view(1, 1, 1, max_end) < end_long.view(B, 1, 1, 1)
-        out_bh = torch.nn.functional.scaled_dot_product_attention(
+        out_bh = _safe_sdpa(
             q.transpose(1, 2),
             k_cache[:, :max_end].transpose(1, 2),
             v_cache[:, :max_end].transpose(1, 2),
@@ -809,11 +852,11 @@ def flash_attn_with_kvcache(
         v_i = v_cache[i, :end_pos].permute(1, 0, 2).unsqueeze(0)
         if alibi_slopes is not None:
             attn_mask = _build_alibi_bias(Sq, end_pos, alibi_slopes, causal and Sq > 1, q.device, q.dtype)
-            o_i = torch.nn.functional.scaled_dot_product_attention(
+            o_i = _safe_sdpa(
                 q_i, k_i, v_i, attn_mask=attn_mask, dropout_p=0.0, is_causal=False, scale=softmax_scale
             )
         else:
-            o_i = torch.nn.functional.scaled_dot_product_attention(
+            o_i = _safe_sdpa(
                 q_i, k_i, v_i, dropout_p=0.0, is_causal=(causal and Sq > 1), scale=softmax_scale
             )
         outs.append(o_i.squeeze(0).permute(1, 0, 2))
@@ -1011,7 +1054,10 @@ class FlashSelfAttentionM(nn.Module):
             self.rotary_emb = None
 
     def _init_kv_cache(self, batch_size, device, dtype, min_capacity: int = 0):
-        max_seq_len = max(self.args.position_length + 512, int(min_capacity))
+        if getattr(self.args, "layer_arc", "normal") != "normal":
+            max_seq_len = max(int(self.args.position_length), int(min_capacity))
+        else:
+            max_seq_len = max(self.args.position_length + 512, int(min_capacity))
         shape = (batch_size, max_seq_len, self.args.num_heads, self.head_dim)
         self.kv_cache = (
             torch.zeros(shape, device=device, dtype=dtype),

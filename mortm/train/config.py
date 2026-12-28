@@ -1,8 +1,45 @@
 import copy
+from dataclasses import dataclass
 import json
+import math
 import os
 from abc import abstractmethod
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, Optional, Sequence, Tuple, Union
+
+
+@dataclass(frozen=True)
+class RvqLayerLossWeightPolicy:
+    """Immutable value object validating positive per-layer RVQ cross-entropy weights."""
+
+    weights: Tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        if not self.weights:
+            raise ValueError("rvq_layer_loss_weights must be a non-empty sequence of positive numbers.")
+        validated: list[float] = []
+        for idx, raw in enumerate(self.weights):
+            if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+                raise ValueError(
+                    f"rvq_layer_loss_weights[{idx}] must be a positive number, got {raw!r}."
+                )
+            val = float(raw)
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(
+                    f"rvq_layer_loss_weights[{idx}] must be finite and > 0.0, got {val!r}."
+                )
+            validated.append(val)
+        object.__setattr__(self, "weights", tuple(validated))
+
+    @classmethod
+    def from_sequence(cls, values: Sequence[Any]) -> "RvqLayerLossWeightPolicy":
+        if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+            raise ValueError(
+                f"rvq_layer_loss_weights must be a list/tuple of positive floats, got {values!r}."
+            )
+        return cls(weights=tuple(values))
+
+    def to_list(self) -> list[float]:
+        return [float(w) for w in self.weights]
 
 import torch
 import torch.distributed as dist
@@ -84,6 +121,17 @@ class TrainArgs:
         self.max_steps: int = max(0, int(data.get('max_steps', 0) or 0))
         # Depth Transformer + OutHead のみを学習しメインバックボーンを固定するフラグ
         self.freeze_backbone: bool = bool(data.get("freeze_backbone", False))
+        raw_layer_weights = data.get("rvq_layer_loss_weights")
+        self.rvq_layer_loss_policy: Optional[RvqLayerLossWeightPolicy] = (
+            RvqLayerLossWeightPolicy.from_sequence(raw_layer_weights)
+            if raw_layer_weights is not None
+            else None
+        )
+        self.rvq_layer_loss_weights: Optional[list[float]] = (
+            self.rvq_layer_loss_policy.to_list()
+            if self.rvq_layer_loss_policy is not None
+            else None
+        )
         dataset_batch_allocation = data.get('dataset_batch_allocation')
         self.dataset_batch_allocation: Optional[list[int]] = None
 
@@ -127,6 +175,8 @@ class TrainArgs:
             out["max_steps"] = int(self.max_steps)
         if self.freeze_backbone or "freeze_backbone" in out:
             out["freeze_backbone"] = bool(self.freeze_backbone)
+        if self.rvq_layer_loss_weights is not None:
+            out["rvq_layer_loss_weights"] = [float(w) for w in self.rvq_layer_loss_weights]
         if self.dataset_batch_allocation is not None:
             out["dataset_batch_allocation"] = list(self.dataset_batch_allocation)
         return out

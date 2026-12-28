@@ -127,16 +127,16 @@ DEFAULT_MODELS = {
             "MORTM5.m5_g1l8_tokenizer_cached.pth",
         ],
     },
-    "m6_g1l16": {
-        "config": "configs/models/mortm5/m6_factorized_g1l16_d128_k2048.json",
+    "m6_g1l8": {
+        "config": "configs/models/mortm5/m6_l2rvq_g1l8_d32_k4096.json",
         "ckpt": _resolve_existing_path([
-            "out/models/mortm5/m6_factorized_g1l16_d128_k2048/MORTM5.M6_Factorized_G1L16_D128_K2048_latest.pth",
-            "out/models/mortm5/M6/MORTM5.M6_Factorized_G1L16_D128_K2048_latest.pth",
+            "out/models/mortm5/m6_l2rvq_g1l8_d32_k4096/MORTM5.M6_L2RVQ_G1L8_D32_K4096_latest.pth",
+            "out/models/mortm5/M6/MORTM5.M6_L2RVQ_G1L8_D32_K4096_latest.pth",
         ]),
         "drive_ckpt_names": [
-            "MORTM5.M6_Factorized_G1L16_D128_K2048_latest.pth",
-            "MORTM5.M6_Factorized_G1L16_D128_K2048.checkpoint.pt",
-            "MORTM5.m6_g1l16_tokenizer_cached.pth",
+            "MORTM5.M6_L2RVQ_G1L8_D32_K4096_latest.pth",
+            "MORTM5.M6_L2RVQ_G1L8_D32_K4096.checkpoint.pt",
+            "MORTM5.m6_g1l8_tokenizer_cached.pth",
         ],
     },
 }
@@ -748,6 +748,19 @@ _HOT_TOK_RVQ_BUILDERS = {
         kmeans_iters=10,
         decay=0.999,
     ),
+    "l2_rvq": lambda m, args: __import__(
+        "mortm.models.modules.vq", fromlist=["EuclideanResidualVQ"]
+    ).EuclideanResidualVQ(
+        dim=args.encoder_wout,
+        num_quantizers=m.num_quantizers,
+        codebook_size=m.codebook_size,
+        quantizer_dropout=m.quantizer_dropout,
+        sync_codebook=False,
+        threshold_ema_dead_code=0.05,
+        kmeans_init=True,
+        kmeans_iters=10,
+        decay=0.999,
+    ),
 }
 
 def _build_hot_encoder(args):
@@ -792,8 +805,9 @@ class _TokMidiVision(nn.Module):
         self.codebook_size = int(getattr(args, "codebook_size", 2048))
         self.quantizer_dropout = float(getattr(args, "quantizer_dropout", 0.0) or 0.0)
         self.token_offset = int(getattr(args, "token_offset", RVQ_TOKEN_OFFSET))
-        if self.vq_type == "factorized" and self.vq_groups != 1:
-            raise ValueError(f"vq_type='factorized' requires vq_groups == 1, got {self.vq_groups}")
+        self.onset_velocity_bins = int(getattr(args, "onset_velocity_bins", 0) or 0)
+        if self.vq_type in ("factorized", "l2_rvq") and self.vq_groups != 1:
+            raise ValueError(f"vq_type='{self.vq_type}' requires vq_groups == 1, got {self.vq_groups}")
         builder = _HOT_TOK_RVQ_BUILDERS.get(self.vq_type)
         if builder is None:
             raise ValueError(f"Unsupported vq_type: {self.vq_type!r}")
@@ -812,6 +826,9 @@ class _TokMidiVision(nn.Module):
 
     @torch.inference_mode()
     def encode_tokens(self, x: torch.Tensor, include_offset: bool = True) -> torch.Tensor:
+        if getattr(self, "onset_velocity_bins", 0) > 0:
+            from mortm.models.modules.vq import OnsetVelocityQuantizer
+            x = OnsetVelocityQuantizer(self.onset_velocity_bins).apply(x)
         z = self.encoder(x)
         if getattr(self, "use_pre_vq_norm", True):
             orig_shape = z.shape
@@ -825,7 +842,7 @@ class _TokMidiVision(nn.Module):
 
 def _build_hot_tok_model(args):
     vq_type = str(getattr(args, "vq_type", "grouped") or "grouped").strip().lower()
-    if vq_type == "factorized":
+    if vq_type in ("factorized", "l2_rvq") or int(getattr(args, "onset_velocity_bins", 0) or 0) > 0:
         try:
             import mortm.models.modules.vq  # noqa: F401
             from mortm.models.modules.config import MORTM5Args as _RepoMORTM5Args

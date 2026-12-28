@@ -1,0 +1,42 @@
+{
+  "optimizer": "muon",
+  "lr_param": 0.001,
+  "weight_decay": 0.1,
+  "momentum": 0.95,
+  "ns_steps": 5,
+  "adjust_lr_fn": "match_rms_adamw",
+  "adamw_betas": [0.9, 0.95],
+  "big_batch_size": 16384,
+  "batch_size": 64,
+  "accumulation_steps": 4,
+  "num_epochs": 1,
+  "is_save_training_progress": true,
+  "val_total_tokens": 250000000,
+  "train_dataset_split": 0.99,
+  "shuffle": true,
+  "checkpoint_percents": [
+    25,
+    50,
+    75,
+    100
+  ],
+  "rvq_layer_loss_weights": [
+    2.0,
+    1.6,
+    1.3,
+    1.1,
+    0.9,
+    0.75,
+    0.65,
+    0.55
+  ],
+  "scheduler": {
+    "type": "wsd",
+    "warmup_steps": 730,
+    "stable_ratio": 0.85,
+    "min_lr_ratio": 0.02,
+    "total_steps": 14610,
+    "auto_total_steps": true
+  },
+  "_note": "True M6 SyMIc-Chunk 600M 1-Epoch Run (m6_g1l8 L2-RVQ G=1 L=8 K=4096 16-bin velocity, full-width Depth cumsum, coarse-weighted layer CE, 16-bar split, batch_size=64 x accum=4 = 256 segments/step, 14,610 steps): Muon (match_rms_adamw) + AdamW, wd=0.1, WSD Scheduler (730 warmup + 85% stable at 1e-3 + 15% cosine cooldown to 2e-5)."
+}

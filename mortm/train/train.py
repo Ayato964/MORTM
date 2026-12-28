@@ -7,7 +7,7 @@ import os
 import random
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
 try:
     import torchaudio
@@ -460,6 +460,71 @@ class MixedSequenceBatchSampler:
 
             yield batch_indices
 
+class LayerWeightedCrossEntropyLoss(nn.Module):
+    """Per-layer weighted Cross-Entropy loss for Chunk-Depth RVQ models.
+
+    Computes `sum(w_i * ce_i) / sum(w_i)` where valid RVQ tokens at intra-chunk position `p`
+    receive weight `layer_weights[p // vq_groups]`, valid special/prefix tokens receive
+    `special_token_weight`, and `ignore_index` tokens receive `0.0`.
+    """
+
+    def __init__(
+        self,
+        layer_weights: Sequence[float],
+        vq_groups: int,
+        token_offset: int,
+        ignore_index: int = 0,
+        special_token_weight: float = 1.0,
+    ) -> None:
+        super().__init__()
+        weights_list = [float(w) for w in layer_weights]
+        if not weights_list or any((not math.isfinite(w) or w <= 0.0) for w in weights_list):
+            raise ValueError(f"layer_weights must be non-empty finite positive floats, got {weights_list}.")
+        self.vq_layers = len(weights_list)
+        self.vq_groups = max(1, int(vq_groups))
+        self.tokens_per_chunk = self.vq_layers * self.vq_groups
+        self.token_offset = int(token_offset)
+        self.ignore_index = int(ignore_index)
+        self.special_token_weight = float(special_token_weight)
+        slot_w = torch.tensor(
+            [w for w in weights_list for _ in range(self.vq_groups)],
+            dtype=torch.float32,
+        )
+        self.register_buffer("slot_weights", slot_w, persistent=False)
+
+    def forward(self, logits_flat: Tensor, target_flat: Tensor) -> Tensor:
+        ce = F.cross_entropy(
+            logits_flat, target_flat, ignore_index=self.ignore_index, reduction="none"
+        ).float()
+        P = self.tokens_per_chunk
+        if target_flat.numel() == 0:
+            return ce.sum() * 0.0
+        if target_flat.numel() % P != 0:
+            raise ValueError(
+                f"LayerWeightedCrossEntropyLoss expects target_flat length divisible by "
+                f"tokens_per_chunk={P}, got {target_flat.numel()}."
+            )
+        ce_2d = ce.view(-1, P)
+        tgt_2d = target_flat.view(-1, P)
+        valid = tgt_2d != self.ignore_index
+        is_rvq = valid & (tgt_2d >= self.token_offset)
+        is_special = valid & ~is_rvq
+        slot_w = self.slot_weights.to(device=logits_flat.device, dtype=torch.float32).view(1, P)
+        w = torch.where(
+            is_rvq,
+            slot_w,
+            torch.where(
+                is_special,
+                torch.full_like(ce_2d, self.special_token_weight),
+                torch.zeros_like(ce_2d),
+            ),
+        )
+        denom = w.sum()
+        if not bool((denom > 0).item()):
+            return ce.sum() * 0.0
+        return (ce_2d * w).sum() / denom
+
+
 class MORTMTrainSet(AbstractTrainSet):
     def __init__(self, args: MORTMArgs, t_args: TrainArgs, tokenizer: Tokenizer, calc_val_loss_tokens, progress: LearningProgress, log_scale=False, project_name="", config=None, load_directory=None, model_name=None, wandb_id=None):
         self.tokenizer = tokenizer
@@ -750,8 +815,32 @@ class MORTM5TrainSet(AbstractTrainSet):
             except Exception as e:
                 print(f"[MORTM5TrainSet] W&B init skipped ({e}).")
 
+        raw_layer_weights = getattr(t_args, "rvq_layer_loss_weights", None)
+        if raw_layer_weights is not None:
+            if getattr(raw_model, "is_symbolic", False) or getattr(args, "model_mode", "") != "chunk":
+                raise ValueError(
+                    "rvq_layer_loss_weights is currently supported only for non-symbolic 'chunk' models, "
+                    f"got model_mode={getattr(args, 'model_mode', None)!r}."
+                )
+            expected_layers = int(getattr(raw_model, "vq_layers", 0))
+            if len(raw_layer_weights) != expected_layers:
+                raise ValueError(
+                    f"rvq_layer_loss_weights length ({len(raw_layer_weights)}) must equal "
+                    f"model.vq_layers ({expected_layers})."
+                )
+            criterion: nn.Module = LayerWeightedCrossEntropyLoss(
+                layer_weights=raw_layer_weights,
+                vq_groups=int(raw_model.vq_groups),
+                token_offset=int(raw_model.token_offset),
+                ignore_index=PAD_TOKEN_ID,
+            ).to(self.device)
+            if self.local_rank == 0:
+                print(f"[MORTM5TrainSet] Using LayerWeightedCrossEntropyLoss weights={raw_layer_weights}")
+        else:
+            criterion = nn.CrossEntropyLoss(ignore_index=PAD_TOKEN_ID).to(self.device)
+
         super().__init__(
-            criterion=nn.CrossEntropyLoss(ignore_index=PAD_TOKEN_ID).to(self.device),
+            criterion=criterion,
             optimizer=optimizer,
             t_args=t_args,
             m_args=args,

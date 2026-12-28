@@ -277,6 +277,21 @@ def _build_hot_factorized_rvq(m, args):
         )
 
 
+def _build_hot_l2_rvq(m, args):
+    from mortm.models.modules.vq import EuclideanResidualVQ as _RepoEuclideanResidualVQ
+    return _RepoEuclideanResidualVQ(
+        dim=args.encoder_wout,
+        num_quantizers=m.num_quantizers,
+        codebook_size=m.codebook_size,
+        quantizer_dropout=m.quantizer_dropout,
+        sync_codebook=False,
+        threshold_ema_dead_code=0.05,
+        kmeans_init=True,
+        kmeans_iters=10,
+        decay=0.999,
+    )
+
+
 _HOT_WORKER_RVQ_BUILDERS = {
     "grouped": lambda m, args: GroupedResidualVQ(
         dim=args.encoder_wout,
@@ -292,6 +307,7 @@ _HOT_WORKER_RVQ_BUILDERS = {
         decay=0.999,
     ),
     "factorized": _build_hot_factorized_rvq,
+    "l2_rvq": _build_hot_l2_rvq,
 }
 
 
@@ -336,8 +352,11 @@ class MidiVision(nn.Module):
         self.codebook_size = int(getattr(args, "codebook_size", 1024))
         self.quantizer_dropout = float(getattr(args, "quantizer_dropout", 0.0) or 0.0)
         self.use_pre_vq_norm = bool(getattr(args, "use_pre_vq_norm", True))
-        if self.vq_type == "factorized" and self.vq_groups != 1:
-            raise ValueError(f"vq_type='factorized' requires vq_groups == 1, got {self.vq_groups}")
+        self.onset_velocity_bins = int(getattr(args, "onset_velocity_bins", 0) or 0)
+        from mortm.models.modules.vq import OnsetVelocityQuantizer
+        self.velocity_quantizer = OnsetVelocityQuantizer(self.onset_velocity_bins)
+        if self.vq_type in ("factorized", "l2_rvq") and self.vq_groups != 1:
+            raise ValueError(f"vq_type='{self.vq_type}' requires vq_groups == 1, got {self.vq_groups}")
         builder = _HOT_WORKER_RVQ_BUILDERS.get(self.vq_type)
         if builder is None:
             raise ValueError(f"Unsupported vq_type: {self.vq_type!r}")
@@ -345,7 +364,11 @@ class MidiVision(nn.Module):
         self.rvq = builder(self, args)
         self.decoder = _build_hot_decoder(args)
 
+    def preprocess_input(self, x: torch.Tensor) -> torch.Tensor:
+        return self.velocity_quantizer.apply(x)
+
     def forward(self, x: torch.Tensor):
+        x = self.preprocess_input(x)
         z = self.encoder(x)
         if getattr(self, "use_pre_vq_norm", True):
             orig_shape = z.shape
@@ -476,6 +499,8 @@ def _run_big_batch_worker(raw_comp, batch_size, my_gen):
                     return
                 sub_u8 = arr_u8[start : start + batch_size]
                 x = torch.from_numpy(sub_u8).to(device=DEVICE, dtype=torch.float32, non_blocking=True).div_(254.0)
+                if hasattr(model, "preprocess_input"):
+                    x = model.preprocess_input(x)
                 optimizer.zero_grad(set_to_none=True)
                 with torch.autocast(device_type=DEVICE.type, dtype=torch.bfloat16):
                     recon, _tokens, commit = model(x)
