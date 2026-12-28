@@ -1217,6 +1217,8 @@ def _run_mortm5_outer_batch_worker(
         model = trainer.model
         optimizer = trainer.optimizer
         scheduler = trainer.scheduler
+        criterion = trainer.criterion
+        use_weighted_criterion = hasattr(criterion, "compute_weighted_sum_and_denom")
         model.train()
 
         batch_size = max(1, int(t_args.batch_size))
@@ -1300,12 +1302,17 @@ def _run_mortm5_outer_batch_worker(
                         else:
                             logits_flat, target_flat = trainer.epoch_fc(model, sub_pack, None)
                     with torch.autocast(device_type=DEVICE.type, enabled=False):
-                        sum_loss = F.cross_entropy(
-                            logits_flat.float(),
-                            target_flat,
-                            ignore_index=PAD_TOKEN_ID,
-                            reduction="sum",
-                        )
+                        if use_weighted_criterion:
+                            valid_tgt = (target_flat != PAD_TOKEN_ID).sum().to(dtype=torch.float32)
+                            sub_mean = criterion(logits_flat.float(), target_flat)
+                            sum_loss = sub_mean * valid_tgt
+                        else:
+                            sum_loss = F.cross_entropy(
+                                logits_flat.float(),
+                                target_flat,
+                                ignore_index=PAD_TOKEN_ID,
+                                reduction="sum",
+                            )
                         scaled_loss = sum_loss / denom
                     scaled_loss.backward()
                     step_loss_sum_gpu += sum_loss.detach()
@@ -1426,14 +1433,17 @@ def _run_mortm5_outer_batch_worker(
             effective_div = accum_steps if (accum_micro_count + 1) >= accum_steps else (accum_micro_count + 1)
 
             with torch.autocast(device_type=DEVICE.type, enabled=False):
-                valid_tgt = (target_flat != PAD_TOKEN_ID).sum()
-                sum_loss = F.cross_entropy(
-                    logits_flat.float(),
-                    target_flat,
-                    ignore_index=PAD_TOKEN_ID,
-                    reduction="sum",
-                )
-                raw_loss = sum_loss / valid_tgt.clamp(min=1).to(dtype=torch.float32)
+                if use_weighted_criterion:
+                    raw_loss = criterion(logits_flat.float(), target_flat)
+                else:
+                    valid_tgt = (target_flat != PAD_TOKEN_ID).sum()
+                    sum_loss = F.cross_entropy(
+                        logits_flat.float(),
+                        target_flat,
+                        ignore_index=PAD_TOKEN_ID,
+                        reduction="sum",
+                    )
+                    raw_loss = sum_loss / valid_tgt.clamp(min=1).to(dtype=torch.float32)
 
             scaled_loss = raw_loss / float(effective_div if will_step and accum_micro_count == 0 else accum_steps)
             if will_step and (accum_micro_count + 1) < accum_steps and accum_micro_count > 0:

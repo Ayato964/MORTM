@@ -388,3 +388,263 @@ def test_verify_m6_tokenizer_gate_smoke():
         report = json.loads(open(out_json).read())
         gate_names = [g["name"] for g in report["gates"]]
         assert gate_names == ["reconstruction", "residual_contraction", "jitter_stability", "tiny_lm_probe"]
+
+
+def test_euclidean_dead_code_revival_grace_period_and_cap():
+    torch.manual_seed(0)
+    thresh = 0.05
+    stage = EuclideanResidualVQ(
+        dim=16,
+        num_quantizers=1,
+        codebook_size=64,
+        quantizer_dropout=0.0,
+        threshold_ema_dead_code=thresh,
+        kmeans_init=True,
+        kmeans_iters=4,
+        kmeans_init_min_samples=64,
+        decay=0.999,
+    ).train().layers[0]
+
+    init_z = torch.randn(64, 16)
+    stage._init_kmeans_(init_z)
+    # Force every code below threshold, and pass fewer active samples (10) than dead codes (64)
+    stage.cluster_size.fill_(0.01)
+    stage.embed_avg.mul_(0.01)
+    active = torch.randn(10, 16)
+    # Use distinct norms so we can verify exactly 10 codes were replaced without duplication
+    _, _, _ = stage(active)
+
+    revived_mask = stage.cluster_size >= thresh
+    assert int(revived_mask.sum().item()) == 10
+    assert torch.allclose(stage.cluster_size[revived_mask], torch.full((10,), thresh * 2.0), atol=1e-6)
+    # Revived rows must be 10 distinct rows copied from `active`
+    assert torch.unique(stage.embed[revived_mask], dim=0).size(0) == 10
+
+    # Next step: none of the revived codes immediately re-die on a single empty step (0.1 * 0.999 = 0.0999 >= 0.05)
+    still_alive_before = revived_mask.clone()
+    prev_embeds = stage.embed.clone()
+    _, idx2, _ = stage(torch.randn(10, 16))
+    unassigned_revived = still_alive_before & (torch.bincount(idx2, minlength=64) == 0)
+    assert (stage.cluster_size[still_alive_before] >= thresh).all()
+    assert bool(unassigned_revived.any().item())
+    # Laplace smoothing shifts unassigned codes by ~eps/cs (< 1e-3), NOT a random dead-code overwrite
+    assert torch.allclose(stage.embed[unassigned_revived], prev_embeds[unassigned_revived], atol=1e-2)
+
+
+def test_euclidean_reservoir_warmup_passthrough_and_decoder_grad():
+    torch.manual_seed(5)
+    tiny_vq_args = MORTM5Args(
+        {
+            "name": "Tiny_M6_Warmup",
+            "roll_w": 24,
+            "roll_h": 128,
+            "track_size": 4,
+            "first_channel": 16,
+            "max_channel": 32,
+            "bottle_channel": 16,
+            "extra_bottle_blocks": 0,
+            "encoder_wout": 32,
+            "vq_type": "l2_rvq",
+            "vq_groups": 1,
+            "encoder_layer": 4,
+            "codebook_dim": 32,
+            "codebook_size": 64,
+            "quantizer_dropout": 0.5,
+            "onset_velocity_bins": 16,
+        }
+    )
+    vq = MidiVision(tiny_vq_args, sync_codebook=False).train()
+    x = torch.zeros(4, 8, 128, 24)
+    x[:, 0, 60, 0] = 0.8
+    x[:, 1, 60, :4] = 1.0
+
+    # While L0 reservoir is still filling (4 < 2*64), x_q must pass through continuously
+    z = vq._encode_latent(x)
+    x_q, _, commit = vq.rvq(z)
+    assert not bool(vq.rvq.layers[0].initted.item())
+    assert torch.equal(x_q, z)
+    assert commit.item() == 0.0
+
+    out = vq.decoder(x_q)
+    loss = F.binary_cross_entropy_with_logits(out, x)
+    loss.backward()
+    assert vq.decoder.w_in.weight.grad is not None
+    assert vq.decoder.w_in.weight.grad.norm().item() > 0.0
+
+
+def test_euclidean_bf16_fp32_cascade_parity_and_cdist():
+    torch.manual_seed(17)
+    rvq = EuclideanResidualVQ(
+        dim=32,
+        num_quantizers=8,
+        codebook_size=64,
+        quantizer_dropout=0.0,
+        kmeans_iters=5,
+        kmeans_init_min_samples=64,
+    ).eval()
+    for l_idx, layer in enumerate(rvq.layers):
+        layer.embed.copy_(torch.randn_like(layer.embed) * (2.0 / (1.3 ** l_idx)) / (32 ** 0.5))
+        layer.initted.fill_(True)
+
+    # Exact cdist check (no mm cancellation)
+    r_big = F.normalize(torch.randn(32, 32), dim=-1) * 11.3137
+    cb_big = r_big[torch.randint(0, 32, (64,))] + torch.randn(64, 32) * 0.02
+    exact = torch.cdist(r_big, cb_big, p=2.0, compute_mode="donot_use_mm_for_euclid_dist").pow(2)
+    actual = rvq.layers[0]._pairwise_sq_dist(r_big, cb_big)
+    assert torch.allclose(actual, exact, atol=0.0, rtol=0.0)
+
+    # fp32 vs autocast(bf16) cascade parity
+    z = F.layer_norm(torch.randn(64, 32), (32,))
+    with torch.no_grad():
+        x_q_fp32, idx_fp32, _ = rvq(z)
+        with torch.autocast(device_type="cpu", dtype=torch.bfloat16):
+            x_q_bf16, idx_bf16, _ = rvq(z)
+    assert torch.equal(idx_fp32, idx_bf16)
+    assert torch.allclose(x_q_fp32, x_q_bf16, atol=1e-5)
+
+
+def test_hot_patches_exec_and_encode_tokens_fast_velocity_quantization():
+    import builtins
+    import types
+    import torch.nn as nn
+    import ConvertMidiVisionTokens as conv_mod
+    import run_remote_gpu as remote_mod
+
+    # 1. TOKENIZER_HOT_PATCH exec in clean namespace and verify _encode_tokens_fast matches encode_tokens
+    class _FakeRouter:
+        routes = []
+
+    class _FakeApp:
+        router = _FakeRouter()
+
+        def add_route(self, *args, **kwargs):
+            pass
+
+    tok_ns = {
+        "__name__": "test_tok_ns",
+        "__builtins__": builtins,
+        "torch": torch,
+        "nn": nn,
+        "np": np,
+        "STATE": {},
+        "DEVICE": torch.device("cpu"),
+        "app": _FakeApp(),
+        "RVQ_TOKEN_OFFSET": 3,
+    }
+    exec(compile(conv_mod.TOKENIZER_HOT_PATCH, "<TOKENIZER_HOT_PATCH>", "exec"), tok_ns)
+
+    cfg = MORTM5Args("configs/models/mortm5/m6_l2rvq_g1l8_d32_k4096.json")
+    vq_repo = MidiVision(cfg, sync_codebook=False).eval()
+    torch.manual_seed(21)
+    x = torch.zeros(4, 8, 128, 24)
+    x[:, 0, 60, 0] = 0.713
+    x[:, 1, 60, :4] = 1.0
+    with torch.no_grad():
+        vq_repo.rvq.force_init_kmeans_from_latents(vq_repo._encode_latent(x))
+        tok_canon = vq_repo.encode_tokens(x, include_offset=True)
+        tok_fast = tok_ns["_encode_tokens_fast"]("m6_g1l8", vq_repo, x, static_bs=4)
+    assert torch.equal(tok_canon, tok_fast)
+
+    # 2. Verify TOKENIZER_HOT_PATCH fallback works when mortm.models.modules.vq cannot be imported
+    orig_import = builtins.__import__
+
+    def _block_vq_import(name, globals=None, locals=None, fromlist=(), level=0):
+        if name == "mortm.models.modules.vq":
+            raise ImportError("blocked for fallback test")
+        return orig_import(name, globals, locals, fromlist, level)
+
+    builtins.__import__ = _block_vq_import
+    try:
+        m_args_ns = types.SimpleNamespace(**cfg.to_dict())
+        m_fb = tok_ns["_TokMidiVision"](m_args_ns).eval()
+        m_fb.load_state_dict(vq_repo.state_dict(), strict=True)
+        with torch.no_grad():
+            tok_fb = tok_ns["_encode_tokens_fast"]("m6_g1l8", m_fb, x, static_bs=4)
+        assert torch.equal(tok_canon, tok_fb)
+
+        # 3. Verify WORKER_HOT_PATCH exec and fallback
+        worker_ns = {
+            "__name__": "test_worker_ns",
+            "__builtins__": builtins,
+            "torch": torch,
+            "nn": nn,
+            "np": np,
+            "STATE": {},
+            "DEVICE": torch.device("cpu"),
+            "app": _FakeApp(),
+        }
+        exec(compile(remote_mod.WORKER_HOT_PATCH, "<WORKER_HOT_PATCH>", "exec"), worker_ns)
+        wm_fb = worker_ns["MidiVision"](m_args_ns).eval()
+        wm_fb.load_state_dict(vq_repo.state_dict(), strict=True)
+        with torch.no_grad():
+            out_fb, _, _ = wm_fb(x)
+            out_repo, _, _ = vq_repo(x)
+        assert torch.allclose(out_fb, out_repo, atol=1e-4)
+    finally:
+        builtins.__import__ = orig_import
+
+
+def test_layer_weighted_loss_no_sync_and_worker_branch():
+    import ast
+    from pathlib import Path
+
+    # Confirm LayerWeightedCrossEntropyLoss has compute_weighted_sum_and_denom and zero .item() calls
+    crit = LayerWeightedCrossEntropyLoss(
+        layer_weights=[4.0, 2.0, 1.0, 0.25], vq_groups=1, token_offset=133, ignore_index=PAD_TOKEN_ID
+    )
+    torch.manual_seed(0)
+    logits = torch.randn(8, 150)
+    targets = torch.tensor([133, 134, 135, 136, 137, 138, 139, 140], dtype=torch.long)
+    w_loss = crit(logits, targets)
+    uw_loss = F.cross_entropy(logits, targets, ignore_index=PAD_TOKEN_ID)
+    assert not torch.allclose(w_loss, uw_loss, atol=1e-3)
+    w_sum, denom = crit.compute_weighted_sum_and_denom(logits, targets)
+    assert torch.allclose(w_loss, w_sum / denom, atol=1e-6)
+    # All-PAD safe zero without .item()
+    pad_only = torch.zeros(8, dtype=torch.long)
+    assert crit(logits, pad_only).item() == 0.0
+
+    # Confirm colab_gpu_worker.py and mortm/train/train.py both reference compute_weighted_sum_and_denom
+    worker_src = (Path(__file__).resolve().parents[1] / "colab_gpu_worker.py").read_text(encoding="utf-8")
+    train_src = (Path(__file__).resolve().parents[1] / "mortm" / "train" / "train.py").read_text(encoding="utf-8")
+    assert "use_weighted_criterion = hasattr(criterion, \"compute_weighted_sum_and_denom\")" in worker_src
+    assert worker_src.count("if use_weighted_criterion:") >= 2
+    assert "if hasattr(criterion, \"compute_weighted_sum_and_denom\"):" in train_src
+    ast.parse(worker_src)
+    ast.parse(train_src)
+
+
+def test_m6_config_name_matches_checkpoint_convention():
+    args = MORTM5Args("configs/models/mortm5/m6_l2rvq_g1l8_d32_k4096.json")
+    assert args.name == "MORTM5"
+
+
+def test_gate_tiny_lm_probe_disjoint_layer_offsets_for_g4():
+    import importlib.util
+    import sys
+    import types
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "verify_m6_tokenizer_gate.py"
+    spec = importlib.util.spec_from_file_location("verify_m6_tokenizer_gate_g4", script_path)
+    assert spec is not None and spec.loader is not None
+    gate_mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = gate_mod
+    spec.loader.exec_module(gate_mod)
+
+    L, G, K = 4, 4, 2048
+    dummy_vq = types.SimpleNamespace(num_quantizers=L, vq_groups=G, codebook_size=K)
+    toks = torch.randint(0, K, (6, L * G), dtype=torch.long)
+    ds = gate_mod.GateProbeDataset(
+        chunks_f32=np.zeros((6, 8, 128, 24), dtype=np.float32),
+        songs_tokens=((np.array([128, 0, -1, -1], dtype=np.int16), toks),),
+    )
+    gate = gate_mod.TinyLmProbeGate(lm_steps=1, seq_chunks=4)
+    tr, _ = gate._build_windows(dummy_vq, ds)
+    body = tr[0][5:]  # skip BOS + 4 slot tokens
+    for l_idx in range(L):
+        sl = body[:, l_idx * G : (l_idx + 1) * G]
+        low = INST_RVQ_TOKEN_OFFSET + l_idx * G * K
+        high = INST_RVQ_TOKEN_OFFSET + (l_idx + 1) * G * K
+        assert int(sl.min().item()) >= low
+        assert int(sl.max().item()) < high

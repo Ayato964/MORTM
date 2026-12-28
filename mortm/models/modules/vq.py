@@ -642,9 +642,7 @@ class EuclideanVQStage(nn.Module):
 
     @staticmethod
     def _pairwise_sq_dist(x: Tensor, cb: Tensor) -> Tensor:
-        x_sq = x.pow(2).sum(dim=-1, keepdim=True)
-        c_sq = cb.pow(2).sum(dim=-1).unsqueeze(0)
-        return x_sq + c_sq - 2.0 * (x @ cb.t())
+        return torch.cdist(x, cb, p=2.0, compute_mode="donot_use_mm_for_euclid_dist").pow(2)
 
     @torch.no_grad()
     def _sample_rows(self, samples: Tensor, count: int) -> Tensor:
@@ -699,7 +697,8 @@ class EuclideanVQStage(nn.Module):
 
             cluster_counts = counts
 
-        safe_counts = cluster_counts.clamp_min(max(self.threshold_ema_dead_code, 1e-3))
+        reset_cs = max(self.threshold_ema_dead_code * 2.0, 1e-3)
+        safe_counts = cluster_counts.clamp_min(reset_cs)
         self.embed.copy_(centroids)
         self.embed_avg.copy_(centroids * safe_counts.unsqueeze(-1))
         self.cluster_size.copy_(safe_counts)
@@ -711,11 +710,20 @@ class EuclideanVQStage(nn.Module):
     def _try_reservoir_init_(self, active_ze: Tensor, allow_init: bool) -> bool:
         if bool(self.initted.item()):
             return True
-        if not allow_init or active_ze.size(0) == 0:
+        if not allow_init:
             return False
-        self._init_reservoir.append(active_ze.detach().float())
-        self._init_reservoir_count += int(active_ze.size(0))
-        if self._init_reservoir_count < self.kmeans_init_min_samples:
+        if active_ze.size(0) > 0:
+            self._init_reservoir.append(active_ze.detach().float())
+            self._init_reservoir_count += int(active_ze.size(0))
+        if self._should_sync():
+            min_count = torch.tensor(
+                self._init_reservoir_count, device=active_ze.device, dtype=torch.long
+            )
+            dist.all_reduce(min_count, op=dist.ReduceOp.MIN)
+            ready = int(min_count.item()) >= self.kmeans_init_min_samples
+        else:
+            ready = self._init_reservoir_count >= self.kmeans_init_min_samples
+        if not ready:
             return False
         pooled = torch.cat(self._init_reservoir, dim=0)[: self.kmeans_init_min_samples]
         self._init_reservoir.clear()
@@ -766,13 +774,28 @@ class EuclideanVQStage(nn.Module):
         if self.threshold_ema_dead_code > 0.0:
             dead = self.cluster_size < self.threshold_ema_dead_code
             if dead.any():
-                num_dead = int(dead.sum().item())
-                repl = self._sample_rows(active_ze.detach(), num_dead)
+                dead_indices = dead.nonzero(as_tuple=False).squeeze(-1)
+                n_avail = int(active_ze.size(0))
                 if sync:
-                    dist.broadcast(repl, src=0)
-                self.embed[dead] = repl
-                self.embed_avg[dead] = repl * self.threshold_ema_dead_code
-                self.cluster_size[dead] = self.threshold_ema_dead_code
+                    avail_t = torch.tensor(n_avail, device=z_e_f.device, dtype=torch.long)
+                    dist.all_reduce(avail_t, op=dist.ReduceOp.MIN)
+                    n_avail = int(avail_t.item())
+                n_replace = min(int(dead_indices.numel()), n_avail)
+                if n_replace > 0:
+                    if int(dead_indices.numel()) > n_replace:
+                        chosen_dead = dead_indices[
+                            torch.randperm(dead_indices.numel(), device=dead_indices.device)[:n_replace]
+                        ]
+                    else:
+                        chosen_dead = dead_indices
+                    repl = self._sample_rows(active_ze.detach(), n_replace)
+                    if sync:
+                        dist.broadcast(chosen_dead, src=0)
+                        dist.broadcast(repl, src=0)
+                    reset_cs = max(self.threshold_ema_dead_code * 2.0, 1e-3)
+                    self.embed[chosen_dead] = repl
+                    self.embed_avg[chosen_dead] = repl * reset_cs
+                    self.cluster_size[chosen_dead] = reset_cs
 
     def forward(
         self,
@@ -911,36 +934,48 @@ class EuclideanResidualVQ(ResidualQuantizerModule):
             raise ValueError(f"Cannot quantize empty tensor with shape {tuple(z.shape)}.")
 
         n_q = self._sample_active_counts(num_items, z.device, num_active_layers)
-        residual = flat_z
-        z_q_sum: Optional[Tensor] = None
-        commit_sum = torch.zeros((), dtype=torch.float32, device=z.device)
-        active_layer_count = 0
-        all_indices = []
-        prev_initted = True
+        device_type = z.device.type
+        autocast_ctx = (
+            torch.autocast(device_type=device_type, enabled=False)
+            if device_type in ("cuda", "cpu")
+            else nullcontext()
+        )
+        with autocast_ctx:
+            flat_z_f = flat_z.float()
+            residual = flat_z_f
+            z_q_sum: Optional[Tensor] = None
+            commit_sum = torch.zeros((), dtype=torch.float32, device=z.device)
+            active_layer_count = 0
+            all_indices = []
+            prev_initted = True
+            any_initted = False
 
-        for layer_idx, layer in enumerate(self.layers):
-            active_l = layer_idx < n_q
-            active_f = active_l.float()
-            z_q_l, idx_l, commit_l = layer(residual, active_mask=active_f, allow_init=prev_initted)
-            is_initted_now = bool(layer.initted.item())
-            all_indices.append(idx_l)
+            for layer_idx, layer in enumerate(self.layers):
+                active_l = layer_idx < n_q
+                active_f = active_l.float()
+                z_q_l, idx_l, commit_l = layer(residual, active_mask=active_f, allow_init=prev_initted)
+                is_initted_now = bool(layer.initted.item())
+                all_indices.append(idx_l)
 
-            if is_initted_now:
-                masked_zq = z_q_l * active_l.to(dtype=z_q_l.dtype).unsqueeze(-1)
-                z_q_sum = masked_zq if z_q_sum is None else z_q_sum + masked_zq
-                residual = residual - z_q_l.detach()
-                if bool(active_l.any().item()):
-                    commit_sum = commit_sum + (commit_l * active_f).sum() / active_f.sum()
-                    active_layer_count += 1
-            elif z_q_sum is None:
-                z_q_sum = torch.zeros_like(flat_z)
+                if is_initted_now:
+                    any_initted = True
+                    z_q_l_f = z_q_l.float()
+                    masked_zq = z_q_l_f * active_f.unsqueeze(-1)
+                    z_q_sum = masked_zq if z_q_sum is None else z_q_sum + masked_zq
+                    residual = residual - z_q_l_f.detach()
+                    if bool(active_l.any().item()):
+                        commit_sum = commit_sum + (commit_l * active_f).sum() / active_f.sum()
+                        active_layer_count += 1
 
-            prev_initted = is_initted_now
+                prev_initted = is_initted_now
 
-        commit_loss = commit_sum / max(1, active_layer_count)
+            commit_loss = commit_sum / max(1, active_layer_count)
+
         indices = torch.stack(all_indices, dim=-1).reshape(*z.shape[:-1], self._num_quantizers).unsqueeze(0)
+        if not any_initted:
+            return flat_z.reshape_as(z), indices, commit_loss
         assert z_q_sum is not None
-        x_q = flat_z + (z_q_sum - flat_z).detach()
+        x_q = flat_z + (z_q_sum.to(dtype=flat_z.dtype) - flat_z).detach()
         return x_q.reshape_as(z), indices, commit_loss
 
     @torch.no_grad()

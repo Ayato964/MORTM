@@ -90,16 +90,23 @@ class ReconstructionGate(TokenizerGate):
         onset_f1s: List[float] = []
         sustain_f1s: List[float] = []
         x_all = torch.from_numpy(dataset.chunks_f32).to(device=device, dtype=torch.float32)
+        bs = 64
         with torch.inference_mode():
-            x_eff = vq_model.preprocess_input(x_all)
-            toks = vq_model.encode_tokens(x_eff, include_offset=True)
+            x_eff_parts: List[torch.Tensor] = []
+            tok_parts: List[torch.Tensor] = []
+            for start in range(0, int(x_all.size(0)), bs):
+                end = min(int(x_all.size(0)), start + bs)
+                x_b = vq_model.preprocess_input(x_all[start:end])
+                x_eff_parts.append(x_b)
+                tok_parts.append(vq_model.encode_tokens(x_b, include_offset=True))
+            x_eff = torch.cat(x_eff_parts, dim=0)
+            toks = torch.cat(tok_parts, dim=0)
             gt_onset = x_eff[:, 0::2] >= 0.5
             gt_sust = x_eff[:, 1::2] >= 0.5
 
             for k in range(1, num_layers + 1):
                 tp_o = fp_o = fn_o = 0
                 tp_s = fp_s = fn_s = 0
-                bs = 64
                 for start in range(0, int(x_eff.size(0)), bs):
                     end = min(int(x_eff.size(0)), start + bs)
                     dec = torch.sigmoid(vq_model.decode_tokens(toks[start:end], num_active_layers=k))
@@ -189,8 +196,13 @@ class ResidualContractionGate(TokenizerGate):
         thresholds: GateThresholds,
     ) -> GateResult:
         x_all = torch.from_numpy(dataset.chunks_f32).to(device=device, dtype=torch.float32)
+        bs = 64
         with torch.inference_mode():
-            z = vq_model._encode_latent(x_all)
+            z_parts = [
+                vq_model._encode_latent(x_all[start : min(int(x_all.size(0)), start + bs)])
+                for start in range(0, int(x_all.size(0)), bs)
+            ]
+            z = torch.cat(z_parts, dim=0)
             norms = self._compute_norms_fallback(vq_model, z)
         deltas = [norms[i + 1] - norms[i] for i in range(len(norms) - 1)]
         monotonic = all(d < 0.0 for d in deltas)
@@ -229,9 +241,18 @@ class JitterStabilityGate(TokenizerGate):
 
         num_layers = int(vq_model.num_quantizers)
         num_groups = int(vq_model.vq_groups)
+        bs = 64
         with torch.inference_mode():
-            t_base = vq_model.encode_tokens(x, include_offset=False).reshape(-1, num_layers, num_groups)
-            t_jit = vq_model.encode_tokens(x_jit, include_offset=False).reshape(-1, num_layers, num_groups)
+            t_base_parts = [
+                vq_model.encode_tokens(x[start : min(int(x.size(0)), start + bs)], include_offset=False)
+                for start in range(0, int(x.size(0)), bs)
+            ]
+            t_jit_parts = [
+                vq_model.encode_tokens(x_jit[start : min(int(x_jit.size(0)), start + bs)], include_offset=False)
+                for start in range(0, int(x_jit.size(0)), bs)
+            ]
+            t_base = torch.cat(t_base_parts, dim=0).reshape(-1, num_layers, num_groups)
+            t_jit = torch.cat(t_jit_parts, dim=0).reshape(-1, num_layers, num_groups)
             flip_by_layer = [
                 round(float((t_base[:, l_i] != t_jit[:, l_i]).float().mean().item() * 100.0), 2)
                 for l_i in range(num_layers)
@@ -279,7 +300,7 @@ class TinyLmProbeGate(TokenizerGate):
                 # Pad/shift RVQ tokens to INST_RVQ_TOKEN_OFFSET + separate_rvq_layers
                 layer_offsets = (
                     torch.arange(num_layers, dtype=torch.long).repeat_interleave(num_groups)
-                    * int(vq_model.codebook_size)
+                    * (num_groups * int(vq_model.codebook_size))
                 )
                 seg_shifted = seg.long() + INST_RVQ_TOKEN_OFFSET + layer_offsets.view(1, P)
                 prefix_ids = [1]  # BOS

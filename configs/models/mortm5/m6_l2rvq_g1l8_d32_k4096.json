@@ -1,5 +1,5 @@
 {
-  "name": "MORTM5_M6_L2RVQ_G1L8_D32_K4096",
+  "name": "MORTM5",
   "d_model": 2048,
   "dim_feedforward": 2048,
   "num_heads": 8,

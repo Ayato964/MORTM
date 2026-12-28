@@ -7,7 +7,7 @@ import os
 import random
 import threading
 import time
-from typing import Any, Optional, Sequence
+from typing import Any, Optional, Sequence, Tuple
 
 try:
     import torchaudio
@@ -492,13 +492,16 @@ class LayerWeightedCrossEntropyLoss(nn.Module):
         )
         self.register_buffer("slot_weights", slot_w, persistent=False)
 
-    def forward(self, logits_flat: Tensor, target_flat: Tensor) -> Tensor:
+    def compute_weighted_sum_and_denom(
+        self, logits_flat: Tensor, target_flat: Tensor
+    ) -> Tuple[Tensor, Tensor]:
         ce = F.cross_entropy(
-            logits_flat, target_flat, ignore_index=self.ignore_index, reduction="none"
+            logits_flat.float(), target_flat, ignore_index=self.ignore_index, reduction="none"
         ).float()
         P = self.tokens_per_chunk
         if target_flat.numel() == 0:
-            return ce.sum() * 0.0
+            zero = ce.sum() * 0.0
+            return zero, zero
         if target_flat.numel() % P != 0:
             raise ValueError(
                 f"LayerWeightedCrossEntropyLoss expects target_flat length divisible by "
@@ -519,10 +522,11 @@ class LayerWeightedCrossEntropyLoss(nn.Module):
                 torch.zeros_like(ce_2d),
             ),
         )
-        denom = w.sum()
-        if not bool((denom > 0).item()):
-            return ce.sum() * 0.0
-        return (ce_2d * w).sum() / denom
+        return (ce_2d * w).sum(), w.sum()
+
+    def forward(self, logits_flat: Tensor, target_flat: Tensor) -> Tensor:
+        w_sum, denom = self.compute_weighted_sum_and_denom(logits_flat, target_flat)
+        return torch.where(denom > 0, w_sum / denom.clamp_min(1e-8), torch.zeros_like(w_sum))
 
 
 class MORTMTrainSet(AbstractTrainSet):
@@ -2020,12 +2024,17 @@ def self_turing(model_name, train_args: TrainArgs, save_directory, trainer: Abst
                                 with torch.autocast(device_type=device.type, dtype=torch.bfloat16):
                                     logits_flat, target_flat = trainer.epoch_fc(model, sub_pack, progress)
                                 with torch.autocast(device_type=device.type, enabled=False):
-                                    sum_loss = F.cross_entropy(
-                                        logits_flat.float(),
-                                        target_flat,
-                                        ignore_index=PAD_TOKEN_ID,
-                                        reduction="sum",
-                                    )
+                                    if hasattr(criterion, "compute_weighted_sum_and_denom"):
+                                        valid_tgt = (target_flat != PAD_TOKEN_ID).sum().to(dtype=torch.float32)
+                                        sub_mean = criterion(logits_flat.float(), target_flat)
+                                        sum_loss = sub_mean * valid_tgt
+                                    else:
+                                        sum_loss = F.cross_entropy(
+                                            logits_flat.float(),
+                                            target_flat,
+                                            ignore_index=PAD_TOKEN_ID,
+                                            reduction="sum",
+                                        )
                                     scaled_loss = sum_loss / local_denom
                                 scaled_loss.backward()
                             step_loss_sum += sum_loss.detach().to(dtype=acc_dtype)

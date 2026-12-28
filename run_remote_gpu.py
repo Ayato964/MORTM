@@ -277,19 +277,291 @@ def _build_hot_factorized_rvq(m, args):
         )
 
 
+class _HotOnsetVelocityQuantizer:
+    def __init__(self, num_bins: int = 0):
+        self.num_bins = int(num_bins)
+
+    def apply(self, x: torch.Tensor) -> torch.Tensor:
+        if self.num_bins == 0:
+            return x
+        onset = x[..., 0::2, :, :]
+        is_onset = onset >= 0.5
+        v_norm = ((onset - 0.5) * 2.0).clamp(0.0, 1.0)
+        bins_f = float(self.num_bins)
+        bin_idx = torch.clamp((v_norm * bins_f).floor(), 0.0, float(self.num_bins - 1))
+        v_q = (bin_idx + 0.5) / bins_f
+        onset_q = torch.where(is_onset, 0.5 + 0.5 * v_q, torch.zeros_like(onset)).to(dtype=x.dtype)
+        out = x.clone()
+        out[..., 0::2, :, :] = onset_q
+        return out
+
+
+class _HotEuclideanVQStage(nn.Module):
+    def __init__(
+        self,
+        dim: int,
+        codebook_size: int,
+        decay: float = 0.999,
+        eps: float = 1e-5,
+        threshold_ema_dead_code: float = 0.05,
+        kmeans_init: bool = True,
+        kmeans_iters: int = 10,
+        kmeans_init_min_samples=None,
+    ):
+        super().__init__()
+        self.dim = int(dim)
+        self.codebook_size = int(codebook_size)
+        self.decay = float(decay)
+        self.eps = float(eps)
+        self.threshold_ema_dead_code = float(threshold_ema_dead_code)
+        self.kmeans_init = bool(kmeans_init)
+        self.kmeans_iters = int(kmeans_iters)
+        self.kmeans_init_min_samples = (
+            max(self.codebook_size * 2, self.codebook_size + 1)
+            if kmeans_init_min_samples is None
+            else int(kmeans_init_min_samples)
+        )
+        self._init_reservoir = []
+        self._init_reservoir_count = 0
+        init_embed = (
+            torch.zeros(self.codebook_size, self.dim, dtype=torch.float32)
+            if self.kmeans_init
+            else torch.randn(self.codebook_size, self.dim, dtype=torch.float32) * (self.dim ** -0.5)
+        )
+        self.register_buffer("initted", torch.tensor(not self.kmeans_init, dtype=torch.bool))
+        self.register_buffer("cluster_size", torch.ones(self.codebook_size, dtype=torch.float32))
+        self.register_buffer("embed_avg", init_embed.clone())
+        self.register_buffer("embed", init_embed.clone())
+
+    @staticmethod
+    def _pairwise_sq_dist(x: torch.Tensor, cb: torch.Tensor) -> torch.Tensor:
+        return torch.cdist(x, cb, p=2.0, compute_mode="donot_use_mm_for_euclid_dist").pow(2)
+
+    @torch.no_grad()
+    def _sample_rows(self, samples: torch.Tensor, count: int) -> torch.Tensor:
+        num_samples = int(samples.size(0))
+        if num_samples == 0:
+            return torch.zeros(count, self.dim, device=samples.device, dtype=samples.dtype)
+        if num_samples >= count:
+            idx = torch.randperm(num_samples, device=samples.device)[:count]
+        else:
+            idx = torch.randint(0, num_samples, (count,), device=samples.device)
+        return samples[idx].clone()
+
+    @torch.no_grad()
+    def _init_kmeans_(self, flat_ze: torch.Tensor) -> None:
+        num_samples = int(flat_ze.size(0))
+        if num_samples == 0:
+            return
+        centroids = self._sample_rows(flat_ze, self.codebook_size)
+        cluster_counts = torch.ones(self.codebook_size, device=flat_ze.device, dtype=flat_ze.dtype)
+        for _ in range(self.kmeans_iters):
+            assign = torch.argmin(self._pairwise_sq_dist(flat_ze, centroids), dim=-1)
+            counts = torch.bincount(assign, minlength=self.codebook_size).to(dtype=flat_ze.dtype)
+            sums = torch.zeros_like(centroids)
+            sums.index_add_(0, assign, flat_ze)
+            non_empty = counts > 0
+            centroids = torch.where(non_empty.unsqueeze(-1), sums / counts.clamp_min(1.0).unsqueeze(-1), centroids)
+            empty = ~non_empty
+            if empty.any():
+                centroids[empty] = self._sample_rows(flat_ze, int(empty.sum().item()))
+            cluster_counts = counts
+        reset_cs = max(self.threshold_ema_dead_code * 2.0, 1e-3)
+        safe_counts = cluster_counts.clamp_min(reset_cs)
+        self.embed.copy_(centroids)
+        self.embed_avg.copy_(centroids * safe_counts.unsqueeze(-1))
+        self.cluster_size.copy_(safe_counts)
+        self.initted.fill_(True)
+        self._init_reservoir.clear()
+        self._init_reservoir_count = 0
+
+    @torch.no_grad()
+    def _try_reservoir_init_(self, active_ze: torch.Tensor, allow_init: bool) -> bool:
+        if bool(self.initted.item()):
+            return True
+        if not allow_init:
+            return False
+        if active_ze.size(0) > 0:
+            self._init_reservoir.append(active_ze.detach().float())
+            self._init_reservoir_count += int(active_ze.size(0))
+        if self._init_reservoir_count < self.kmeans_init_min_samples:
+            return False
+        pooled = torch.cat(self._init_reservoir, dim=0)[: self.kmeans_init_min_samples]
+        self._init_reservoir.clear()
+        self._init_reservoir_count = 0
+        self._init_kmeans_(pooled)
+        return True
+
+    @torch.no_grad()
+    def _update_ema_(self, z_e_f: torch.Tensor, indices: torch.Tensor, active_ze: torch.Tensor, active_mask=None) -> None:
+        weights = active_mask.to(dtype=z_e_f.dtype) if active_mask is not None else torch.ones(z_e_f.size(0), device=z_e_f.device, dtype=z_e_f.dtype)
+        cnt = torch.zeros(self.codebook_size, device=z_e_f.device, dtype=z_e_f.dtype)
+        cnt.scatter_add_(0, indices, weights)
+        esum = torch.zeros(self.codebook_size, self.dim, device=z_e_f.device, dtype=z_e_f.dtype)
+        esum.index_add_(0, indices, z_e_f.detach() * weights.unsqueeze(-1))
+        if cnt.sum() <= 0:
+            return
+        self.cluster_size.mul_(self.decay).add_(cnt, alpha=1.0 - self.decay)
+        self.embed_avg.mul_(self.decay).add_(esum, alpha=1.0 - self.decay)
+        total_n = self.cluster_size.sum()
+        smoothed = (self.cluster_size + self.eps) / (total_n + self.codebook_size * self.eps) * total_n
+        self.embed.copy_(self.embed_avg / smoothed.unsqueeze(-1))
+        if self.threshold_ema_dead_code > 0.0:
+            dead = self.cluster_size < self.threshold_ema_dead_code
+            if dead.any():
+                dead_indices = dead.nonzero(as_tuple=False).squeeze(-1)
+                n_replace = min(int(dead_indices.numel()), int(active_ze.size(0)))
+                if n_replace > 0:
+                    if int(dead_indices.numel()) > n_replace:
+                        chosen_dead = dead_indices[torch.randperm(dead_indices.numel(), device=dead_indices.device)[:n_replace]]
+                    else:
+                        chosen_dead = dead_indices
+                    repl = self._sample_rows(active_ze.detach(), n_replace)
+                    reset_cs = max(self.threshold_ema_dead_code * 2.0, 1e-3)
+                    self.embed[chosen_dead] = repl
+                    self.embed_avg[chosen_dead] = repl * reset_cs
+                    self.cluster_size[chosen_dead] = reset_cs
+
+    def forward(self, residual: torch.Tensor, active_mask=None, allow_init: bool = True):
+        device_type = residual.device.type
+        ac_ctx = torch.autocast(device_type=device_type, enabled=False) if device_type in ("cuda", "cpu") else contextlib.nullcontext()
+        with ac_ctx:
+            residual_f = residual.float()
+            active_bool = (active_mask > 0.5) if active_mask is not None else None
+            has_active = active_bool is not None and bool(active_bool.any().item())
+            active_ze = residual_f[active_bool] if has_active else residual_f
+            if self.training and not bool(self.initted.item()):
+                if not self._try_reservoir_init_(active_ze, allow_init=allow_init):
+                    return (
+                        torch.zeros_like(residual),
+                        torch.zeros(residual.size(0), dtype=torch.long, device=residual.device),
+                        torch.zeros(residual.size(0), dtype=torch.float32, device=residual.device),
+                    )
+            indices = torch.argmin(self._pairwise_sq_dist(residual_f, self.embed.float()), dim=-1)
+            if self.training:
+                self._update_ema_(residual_f, indices, active_ze, active_mask)
+            z_q = F.embedding(indices, self.embed)
+            commit_per_item = F.mse_loss(residual_f, z_q.detach(), reduction="none").mean(dim=-1)
+        return z_q.to(dtype=residual.dtype), indices, commit_per_item
+
+    def decode_indices(self, indices: torch.Tensor) -> torch.Tensor:
+        return F.embedding(indices, self.embed)
+
+
+class _HotEuclideanResidualVQ(nn.Module):
+    def __init__(
+        self,
+        *,
+        dim: int,
+        num_quantizers: int,
+        codebook_size: int,
+        quantizer_dropout: float = 0.0,
+        threshold_ema_dead_code: float = 0.05,
+        kmeans_init: bool = True,
+        kmeans_iters: int = 10,
+        decay: float = 0.999,
+        eps: float = 1e-5,
+    ):
+        super().__init__()
+        self.dim = int(dim)
+        self.num_quantizers = int(num_quantizers)
+        self.codebook_size = int(codebook_size)
+        self.codebook_dim = self.dim
+        self.quantizer_dropout = float(quantizer_dropout)
+        self.layers = nn.ModuleList([
+            _HotEuclideanVQStage(
+                dim=self.dim,
+                codebook_size=self.codebook_size,
+                decay=decay,
+                eps=eps,
+                threshold_ema_dead_code=threshold_ema_dead_code,
+                kmeans_init=kmeans_init,
+                kmeans_iters=kmeans_iters,
+            )
+            for _ in range(self.num_quantizers)
+        ])
+
+    def forward(self, z: torch.Tensor, num_active_layers=None):
+        flat_z = z.reshape(-1, self.dim)
+        n_items = int(flat_z.size(0))
+        if num_active_layers is not None:
+            n_q = torch.full((n_items,), int(num_active_layers), dtype=torch.long, device=z.device)
+        elif self.training and self.quantizer_dropout > 0.0:
+            drop_mask = torch.rand(n_items, device=z.device) < self.quantizer_dropout
+            rand_cutoff = torch.randint(1, self.num_quantizers + 1, (n_items,), device=z.device)
+            n_q = torch.where(drop_mask, rand_cutoff, torch.full((n_items,), self.num_quantizers, dtype=torch.long, device=z.device))
+        else:
+            n_q = torch.full((n_items,), self.num_quantizers, dtype=torch.long, device=z.device)
+        device_type = z.device.type
+        ac_ctx = torch.autocast(device_type=device_type, enabled=False) if device_type in ("cuda", "cpu") else contextlib.nullcontext()
+        with ac_ctx:
+            residual = flat_z.float()
+            z_q_sum = None
+            commit_sum = torch.zeros((), dtype=torch.float32, device=z.device)
+            active_layer_count = 0
+            all_indices = []
+            prev_initted = True
+            any_initted = False
+            for l_idx, layer in enumerate(self.layers):
+                active_l = l_idx < n_q
+                active_f = active_l.float()
+                z_q_l, idx_l, commit_l = layer(residual, active_mask=active_f, allow_init=prev_initted)
+                is_initted_now = bool(layer.initted.item())
+                all_indices.append(idx_l)
+                if is_initted_now:
+                    any_initted = True
+                    z_q_l_f = z_q_l.float()
+                    masked_zq = z_q_l_f * active_f.unsqueeze(-1)
+                    z_q_sum = masked_zq if z_q_sum is None else z_q_sum + masked_zq
+                    residual = residual - z_q_l_f.detach()
+                    if bool(active_l.any().item()):
+                        commit_sum = commit_sum + (commit_l * active_f).sum() / active_f.sum()
+                        active_layer_count += 1
+                prev_initted = is_initted_now
+            commit_loss = commit_sum / max(1, active_layer_count)
+        indices = torch.stack(all_indices, dim=-1).reshape(*z.shape[:-1], self.num_quantizers).unsqueeze(0)
+        if not any_initted:
+            return flat_z.reshape_as(z), indices, commit_loss
+        x_q = flat_z + (z_q_sum.to(dtype=flat_z.dtype) - flat_z).detach()
+        return x_q.reshape_as(z), indices, commit_loss
+
+    def decode_from_indices(self, indices: torch.Tensor, num_active_layers=None) -> torch.Tensor:
+        idx_2d = indices.squeeze(0) if indices.dim() == 3 else indices
+        n_use = int(idx_2d.size(-1)) if num_active_layers is None else int(num_active_layers)
+        out = self.layers[0].decode_indices(idx_2d[:, 0])
+        for l_idx in range(1, n_use):
+            out = out + self.layers[l_idx].decode_indices(idx_2d[:, l_idx])
+        return out
+
+    def get_output_from_indices(self, indices: torch.Tensor) -> torch.Tensor:
+        return self.decode_from_indices(indices, num_active_layers=None)
+
+
 def _build_hot_l2_rvq(m, args):
-    from mortm.models.modules.vq import EuclideanResidualVQ as _RepoEuclideanResidualVQ
-    return _RepoEuclideanResidualVQ(
-        dim=args.encoder_wout,
-        num_quantizers=m.num_quantizers,
-        codebook_size=m.codebook_size,
-        quantizer_dropout=m.quantizer_dropout,
-        sync_codebook=False,
-        threshold_ema_dead_code=0.05,
-        kmeans_init=True,
-        kmeans_iters=10,
-        decay=0.999,
-    )
+    try:
+        from mortm.models.modules.vq import EuclideanResidualVQ as _RepoEuclideanResidualVQ
+        return _RepoEuclideanResidualVQ(
+            dim=args.encoder_wout,
+            num_quantizers=m.num_quantizers,
+            codebook_size=m.codebook_size,
+            quantizer_dropout=m.quantizer_dropout,
+            sync_codebook=False,
+            threshold_ema_dead_code=0.05,
+            kmeans_init=True,
+            kmeans_iters=10,
+            decay=0.999,
+        )
+    except Exception:
+        return _HotEuclideanResidualVQ(
+            dim=args.encoder_wout,
+            num_quantizers=m.num_quantizers,
+            codebook_size=m.codebook_size,
+            quantizer_dropout=m.quantizer_dropout,
+            threshold_ema_dead_code=0.05,
+            kmeans_init=True,
+            kmeans_iters=10,
+            decay=0.999,
+        )
 
 
 _HOT_WORKER_RVQ_BUILDERS = {
@@ -353,8 +625,11 @@ class MidiVision(nn.Module):
         self.quantizer_dropout = float(getattr(args, "quantizer_dropout", 0.0) or 0.0)
         self.use_pre_vq_norm = bool(getattr(args, "use_pre_vq_norm", True))
         self.onset_velocity_bins = int(getattr(args, "onset_velocity_bins", 0) or 0)
-        from mortm.models.modules.vq import OnsetVelocityQuantizer
-        self.velocity_quantizer = OnsetVelocityQuantizer(self.onset_velocity_bins)
+        try:
+            from mortm.models.modules.vq import OnsetVelocityQuantizer
+            self.velocity_quantizer = OnsetVelocityQuantizer(self.onset_velocity_bins)
+        except Exception:
+            self.velocity_quantizer = _HotOnsetVelocityQuantizer(self.onset_velocity_bins)
         if self.vq_type in ("factorized", "l2_rvq") and self.vq_groups != 1:
             raise ValueError(f"vq_type='{self.vq_type}' requires vq_groups == 1, got {self.vq_groups}")
         builder = _HOT_WORKER_RVQ_BUILDERS.get(self.vq_type)
